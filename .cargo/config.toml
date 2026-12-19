@@ -1,0 +1,5 @@
+[target.aarch64-linux-android]
+linker = "/root/github/toolchain/android-linker.sh"
+
+[build]
+target = "aarch64-linux-android"
