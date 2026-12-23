@@ -11,6 +11,7 @@ pub mod iface;
 pub mod kparams;
 pub mod kpsolve;
 pub mod llm;
+pub mod log;
 pub mod mel;
 pub mod run;
 pub mod serve;
@@ -20,8 +21,8 @@ pub mod tile;
 pub mod tokenizer;
 pub mod wav;
 
-/// 带本地时间戳的日志（stderr）。
+/// 一行 JSON 日志（stderr）：`{"ts":"…","event":"log","msg":"…"}`，见 `log`。
 #[macro_export]
 macro_rules! elog {
-    ($($t:tt)*) => { eprintln!("{} {}", $crate::clock::stamp(), format_args!($($t)*)) };
+    ($($t:tt)*) => { $crate::log::text(&format!($($t)*)) };
 }

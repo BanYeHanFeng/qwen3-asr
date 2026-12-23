@@ -5,6 +5,7 @@
 
 use crate::audio;
 use crate::hotwords;
+use crate::log;
 use crate::run::{self, Asr};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -53,30 +54,27 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
     }
 }
 
-/// 一个连接 = 一次请求：读请求 → 路由 → 回包 → 一行状态日志（`/health` 不打）。
-/// 状态行口径：`serve: <METHOD> <PATH> → <状态码> <总耗时> ms (read X resp Y) | <业务行>`，
-/// 总耗时含读请求体（客户端上传）与回包；业务行 = 转写的 bytes/文本/分段耗时或 error。
+/// 每请求状态行（JSONL，一行一个对象，写 stderr）：`/health` 不打。
+/// 公共字段 `ts` 本地时间戳、`event` 固定 "serve.request"、`method`/`path`（读请求失败为 null）、
+/// `status`、`ms` 总耗时（含读请求体与回包）、`read_ms`/`resp_ms`；业务字段见 `Note`。
 fn handle(mut s: TcpStream, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut Option<Asr>, seq: &mut u64) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
     let t0 = Instant::now();
     let mut read_ms = 0.0;
-    let (route, status, body, note) = match read_request(&mut s) {
-        Err(e) => ("-".to_string(), 400, json_error(&e), format!("error: {e}")),
+    let (method, path, status, body, note) = match read_request(&mut s) {
+        Err(e) => (None, None, 400, json_error(&e), Note::Fail(e)),
         Ok(req) => {
             read_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let route = format!("{} {}", req.method, req.path);
-            match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/health") => (route, 200, r#"{"status":"ok"}"#.to_string(), String::new()),
-                ("POST", "/v1/audio/transcriptions") => {
-                    let (st, bd, nt) = transcribe(&req, llm, mmproj, opts, asr, seq);
-                    (route, st, bd, nt)
-                }
+            let (status, body, note) = match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/health") => (200, r#"{"status":"ok"}"#.to_string(), Note::Silent),
+                ("POST", "/v1/audio/transcriptions") => transcribe(&req, llm, mmproj, opts, asr, seq),
                 (m, p) => {
                     let e = format!("no route {m} {p}");
-                    (route, 404, json_error(&e), format!("error: {e}"))
+                    (404, json_error(&e), Note::Fail(e))
                 }
-            }
+            };
+            (Some(req.method), Some(req.path), status, body, note)
         }
     };
     let t_resp = Instant::now();
@@ -85,15 +83,62 @@ fn handle(mut s: TcpStream, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut
     if let Err(e) = r {
         crate::elog!("serve: respond: {e}");
     }
-    if !note.is_empty() {
-        crate::elog!(
-            "serve: {route} → {status} {:.1} ms (read {read_ms:.1} resp {resp_ms:.1}) | {note}",
-            t0.elapsed().as_secs_f64() * 1e3
-        );
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    if let Some(line) = note.json(method.as_deref(), path.as_deref(), status, ms, read_ms, resp_ms) {
+        eprintln!("{line}");
     }
 }
 
-/// 转写：返回 (状态码, 响应体, 业务日志行)。
+/// 状态行的业务字段。
+enum Note {
+    /// 不打状态行（`/health`）。
+    Silent,
+    /// 400/404/500：只带 `error`。
+    Fail(String),
+    /// 音频被判跳过：`id`/`bytes`/`skip`。
+    Skip { id: u64, bytes: usize, why: String },
+    /// 转写成功：`id`/`bytes`/`text`/`ctx` 与分段耗时。
+    Done { id: u64, bytes: usize, text: String, ctx: usize, write_ms: f64, prep_ms: f64, tr_ms: f64 },
+}
+
+impl Note {
+    /// 一行 JSONL（`serve.request`）；`Silent` → None。
+    fn json(&self, method: Option<&str>, path: Option<&str>, status: u16, ms: f64, read_ms: f64, resp_ms: f64) -> Option<String> {
+        if matches!(self, Note::Silent) {
+            return None;
+        }
+        let opt = |v: Option<&str>| v.map_or_else(|| "null".to_string(), log::s);
+        let mut f: Vec<(&str, String)> = vec![
+            ("method", opt(method)),
+            ("path", opt(path)),
+            ("status", log::num(status)),
+            ("ms", log::f1(ms)),
+            ("read_ms", log::f1(read_ms)),
+            ("resp_ms", log::f1(resp_ms)),
+        ];
+        match self {
+            Note::Silent => {}
+            Note::Fail(e) => f.push(("error", log::s(e))),
+            Note::Skip { id, bytes, why } => {
+                f.push(("id", log::num(id)));
+                f.push(("bytes", log::num(bytes)));
+                f.push(("skip", log::s(why)));
+            }
+            Note::Done { id, bytes, text, ctx, write_ms, prep_ms, tr_ms } => {
+                f.push(("id", log::num(id)));
+                f.push(("bytes", log::num(bytes)));
+                f.push(("text", log::s(text)));
+                f.push(("ctx", log::num(ctx)));
+                f.push(("write_ms", log::f1(*write_ms)));
+                f.push(("prep_ms", log::f1(*prep_ms)));
+                f.push(("transcribe_ms", log::f1(*tr_ms)));
+            }
+        }
+        Some(log::line(&crate::clock::stamp(), "serve.request", &f))
+    }
+}
+
+/// 转写：返回 (状态码, 响应体, 状态行业务字段)。
 fn transcribe(
     req: &Request,
     llm: &str,
@@ -101,11 +146,11 @@ fn transcribe(
     opts: &ServeOpts,
     asr: &mut Option<Asr>,
     seq: &mut u64,
-) -> (u16, String, String) {
+) -> (u16, String, Note) {
     let ct = req.headers.get("content-type").cloned().unwrap_or_default();
     let Some((ext, bytes)) = multipart_file(&ct, &req.body) else {
         let e = "multipart/form-data 里没有 file 字段";
-        return (400, json_error(e), format!("error: {e}"));
+        return (400, json_error(e), Note::Fail(e.to_string()));
     };
     *seq += 1;
     let id = *seq;
@@ -113,7 +158,7 @@ fn transcribe(
     let tmp = format!("{}/qwen3asr-srv-{}-{}.{ext}", std::env::temp_dir().display(), std::process::id(), id);
     if let Err(e) = std::fs::write(&tmp, &bytes) {
         let e = format!("write {tmp}: {e}");
-        return (500, json_error(&e), format!("error: {e}"));
+        return (500, json_error(&e), Note::Fail(e));
     }
     let t_write = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
@@ -121,7 +166,7 @@ fn transcribe(
     let _ = std::fs::remove_file(&tmp);
     let t_prep = t1.elapsed().as_secs_f64() * 1e3;
     if let Some(why) = &prep.skip {
-        return (200, json_text(""), format!("#{id} {} B → 跳过（{why}）", bytes.len()));
+        return (200, json_text(""), Note::Skip { id, bytes: bytes.len(), why: why.clone() });
     }
     let asr = asr.get_or_insert_with(|| Asr::new(llm, mmproj));
     let ctx = context_text(opts);
@@ -133,13 +178,9 @@ fn transcribe(
     }
     let t_tr = t2.elapsed().as_secs_f64() * 1e3;
     let text = run::join_texts(&texts);
-    let note = format!(
-        "#{id} {} B → {}（ctx {} 字）| write {t_write:.1} prep {t_prep:.1} transcribe {t_tr:.1} ms",
-        bytes.len(),
-        run::flat(&text),
-        ctx.chars().count()
-    );
-    (200, json_text(&text), note)
+    let n_ctx = ctx.chars().count();
+    let body = json_text(&text);
+    (200, body, Note::Done { id, bytes: bytes.len(), text, ctx: n_ctx, write_ms: t_write, prep_ms: t_prep, tr_ms: t_tr })
 }
 
 struct Request {
@@ -215,27 +256,11 @@ fn respond(s: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
 }
 
 fn json_text(t: &str) -> String {
-    format!("{{\"text\":\"{}\"}}", json_escape(t))
+    format!(r#"{{"text":{}}}"#, log::s(t))
 }
 
 fn json_error(m: &str) -> String {
-    format!("{{\"error\":\"{}\"}}", json_escape(m))
-}
-
-fn json_escape(s: &str) -> String {
-    let mut o = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => o += "\\\"",
-            '\\' => o += "\\\\",
-            '\n' => o += "\\n",
-            '\r' => o += "\\r",
-            '\t' => o += "\\t",
-            c if (c as u32) < 0x20 => o += &format!("\\u{:04x}", c as u32),
-            c => o.push(c),
-        }
-    }
-    o
+    format!(r#"{{"error":{}}}"#, log::s(m))
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -298,6 +323,23 @@ mod tests {
         assert_eq!(ext, "wav");
         assert_eq!(data, b"RIFFxxxx");
         assert!(multipart_file("application/json", body).is_none());
+    }
+
+    #[test]
+    fn status_line_is_one_json_object() {
+        let d = Note::Done { id: 7, bytes: 12, text: "a\"b\nc".into(), ctx: 3, write_ms: 0.1, prep_ms: 0.4, tr_ms: 162.8 };
+        let s = d.json(Some("POST"), Some("/v1/audio/transcriptions"), 200, 328.4, 1.2, 0.1).unwrap();
+        assert!(s.starts_with(r#"{"ts":"20"#) && s.contains(r#""event":"serve.request""#), "{s}");
+        assert!(
+            s.ends_with(r#""method":"POST","path":"/v1/audio/transcriptions","status":200,"ms":328.4,"read_ms":1.2,"resp_ms":0.1,"id":7,"bytes":12,"text":"a\"b\nc","ctx":3,"write_ms":0.1,"prep_ms":0.4,"transcribe_ms":162.8}"#),
+            "{s}"
+        );
+        assert!(!s.contains('\n'));
+        assert!(Note::Silent.json(Some("GET"), Some("/health"), 200, 0.1, 0.1, 0.0).is_none());
+        let f = Note::Fail("no route HEAD /".into()).json(None, None, 404, 0.4, 0.3, 0.1).unwrap();
+        assert!(f.contains(r#""method":null,"path":null"#) && f.contains(r#""error":"no route HEAD /""#), "{f}");
+        let k = Note::Skip { id: 3, bytes: 5, why: "静音".into() }.json(Some("POST"), Some("/v1/audio/transcriptions"), 200, 9.0, 1.0, 0.0).unwrap();
+        assert!(k.ends_with(r#""id":3,"bytes":5,"skip":"静音"}"#), "{k}");
     }
 
     #[test]

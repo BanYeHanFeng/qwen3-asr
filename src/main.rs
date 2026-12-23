@@ -460,7 +460,7 @@ fn cmd_s13_ops(gguf: &str, kind: &str, l: u32, out: &str) {
 /// 热词分词门：`tok <llm.gguf> <文本>...` 打印 token id 与 decode 往返（验证 encode ↔ detok 自洽）。
 fn cmd_tok(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: qwen3-asr tok <llm.gguf> <文本>...");
+        qwen3_asr::elog!("usage: qwen3-asr tok <llm.gguf> <文本>...");
         std::process::exit(1);
     }
     let tokens = Gguf::open(&args[0]).tokens;
@@ -499,7 +499,7 @@ fn cmd_run(args: &[String]) {
         i += 1;
     }
     if pos.len() < 3 {
-        eprintln!("usage: qwen3-asr run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本]");
+        qwen3_asr::elog!("usage: qwen3-asr run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本]");
         std::process::exit(1);
     }
     let (llm, mmproj, files) = (pos[0], pos[1], &pos[2..]);
@@ -1068,7 +1068,7 @@ fn check_against_table(
 ) {
     if let Some(old) = table.get(&h) {
         if old != v {
-            eprintln!("求解结果与表不一致: hash {h:016x} opcode {opcode}");
+            qwen3_asr::elog!("求解结果与表不一致: hash {h:016x} opcode {opcode}");
             std::process::exit(1);
         }
     }
@@ -1187,7 +1187,7 @@ fn cmd_kp_gen(llm: &str, mmproj: &str, out: &str, all: bool) {
         }
     }
     if dup_nb > 0 {
-        eprintln!("warning: {dup_nb} 个 op 与同 hash 条目描述符不同（步长不在 hash 里）");
+        qwen3_asr::elog!("warning: {dup_nb} 个 op 与同 hash 条目描述符不同（步长不在 hash 里）");
     }
 
     let table: BTreeMap<u64, [i32; HTP_OP_MAX_KERN_PARAMS]> = kp.entries().collect();
@@ -1221,7 +1221,7 @@ fn cmd_kp_gen(llm: &str, mmproj: &str, out: &str, all: bool) {
     }
     if !unsolved.is_empty() {
         let missing_ops: std::collections::BTreeSet<u32> = unsolved.iter().map(|h| reqs[h].0).collect();
-        eprintln!(
+        qwen3_asr::elog!(
             "kpsolve: {} / {} 条解不出来（opcode {:?}），先补 src/kpsolve.rs 对应求解器",
             unsolved.len(),
             ask.len(),
@@ -1244,21 +1244,21 @@ fn main() {
         Some("probe") => cmd_probe(),
         Some("s11-tile") => {
             if args.len() < 5 {
-                eprintln!("usage: qwen3-asr s11-tile <gguf> <tensor> <out.bin>");
+                qwen3_asr::elog!("usage: qwen3-asr s11-tile <gguf> <tensor> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s11_tile(&args[2], &args[3], &args[4]);
         }
         Some("s11-sha") => {
             if args.len() < 3 {
-                eprintln!("usage: qwen3-asr s11-sha <gguf> [out.txt]");
+                qwen3_asr::elog!("usage: qwen3-asr s11-sha <gguf> [out.txt]");
                 std::process::exit(1);
             }
             cmd_s11_sha(&args[2], args.get(3).map(|s| s.as_str()));
         }
         Some("s13-ops") => {
             if args.len() < 4 {
-                eprintln!("usage: qwen3-asr s13-ops <llm.gguf|mmproj.gguf> <enc|prefill:L|decode> <out.txt>");
+                qwen3_asr::elog!("usage: qwen3-asr s13-ops <llm.gguf|mmproj.gguf> <enc|prefill:L|decode> <out.txt>");
                 std::process::exit(1);
             }
             let (kind, l) = match args[3].split_once(':') {
@@ -1269,7 +1269,7 @@ fn main() {
         }
         Some("s16-diff") => {
             if args.len() < 4 {
-                eprintln!("usage: qwen3-asr s16-diff <llm.gguf> <tokens.bin> [rounds] [dec]");
+                qwen3_asr::elog!("usage: qwen3-asr s16-diff <llm.gguf> <tokens.bin> [rounds] [dec]");
                 std::process::exit(1);
             }
             let rounds = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(3);
@@ -1278,7 +1278,7 @@ fn main() {
         }
         Some("s13-decode") => {
             if args.len() < 6 {
-                eprintln!("usage: qwen3-asr s13-decode <llm.gguf> <tokens.bin> <ref_prefill_logits.bin|-> <ref_decode_logits.bin|-> [steps]");
+                qwen3_asr::elog!("usage: qwen3-asr s13-decode <llm.gguf> <tokens.bin> <ref_prefill_logits.bin|-> <ref_decode_logits.bin|-> [steps]");
                 std::process::exit(1);
             }
             let steps = args.get(6).map(|s| s.parse().unwrap()).unwrap_or(1);
@@ -1287,7 +1287,7 @@ fn main() {
         }
         Some("s26-verify") => {
             if args.len() < 4 {
-                eprintln!("usage: qwen3-asr s26-verify <llm.gguf> <tokens.bin> [m] [reps] [scan 块数]");
+                qwen3_asr::elog!("usage: qwen3-asr s26-verify <llm.gguf> <tokens.bin> [m] [reps] [scan 块数]");
                 std::process::exit(1);
             }
             let m = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(graph::LLM_VERIFY_M as usize);
@@ -1297,14 +1297,14 @@ fn main() {
         }
         Some("s26-tap") => {
             if args.len() < 4 {
-                eprintln!("usage: qwen3-asr s26-tap <llm.gguf> <tokens.bin> [outdir]");
+                qwen3_asr::elog!("usage: qwen3-asr s26-tap <llm.gguf> <tokens.bin> [outdir]");
                 std::process::exit(1);
             }
             cmd_s26_tap(&args[2], &args[3], args.get(4).map(|s| s.as_str()));
         }
         Some("s26-draft") => {
             if args.len() < 5 {
-                eprintln!("usage: qwen3-asr s26-draft <llm.gguf> <draft.gguf> <tokens.bin> [reps] [outdir]");
+                qwen3_asr::elog!("usage: qwen3-asr s26-draft <llm.gguf> <draft.gguf> <tokens.bin> [reps] [outdir]");
                 std::process::exit(1);
             }
             let reps = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(10);
@@ -1312,14 +1312,14 @@ fn main() {
         }
         Some("s12-mel") => {
             if args.len() < 4 {
-                eprintln!("usage: qwen3-asr s12-mel <wav> <mel_ref.bin>");
+                qwen3_asr::elog!("usage: qwen3-asr s12-mel <wav> <mel_ref.bin>");
                 std::process::exit(1);
             }
             cmd_s12_mel(&args[2], &args[3]);
         }
         Some("s12-enc") => {
             if args.len() < 6 {
-                eprintln!("usage: qwen3-asr s12-enc <mmproj.gguf> <wav|mel.bin> <ref_projected.bin> <out.bin>");
+                qwen3_asr::elog!("usage: qwen3-asr s12-enc <mmproj.gguf> <wav|mel.bin> <ref_projected.bin> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s12_enc(&args[2], &args[3], &args[4], &args[5]);
@@ -1338,13 +1338,13 @@ fn main() {
                 }
             }
             if pos.len() < 2 {
-                eprintln!("usage: qwen3-asr kp-gen <llm.gguf> <mmproj.gguf> [out.bin] [--all]");
+                qwen3_asr::elog!("usage: qwen3-asr kp-gen <llm.gguf> <mmproj.gguf> [out.bin] [--all]");
                 std::process::exit(1);
             }
             let out = match pos.get(2) {
                 Some(s) => s.as_str(),
                 None if all => {
-                    eprintln!("--all 只做校验，请显式给 out（例如 /tmp/kp.out）");
+                    qwen3_asr::elog!("--all 只做校验，请显式给 out（例如 /tmp/kp.out）");
                     std::process::exit(1);
                 }
                 None => "src/kparams.bin",
@@ -1353,13 +1353,13 @@ fn main() {
         }
         Some("s10") => {
             if args.len() < 6 {
-                eprintln!("usage: qwen3-asr s10 <dump.bin> <weight.tiled.bin> <act.bin> <out.bin>");
+                qwen3_asr::elog!("usage: qwen3-asr s10 <dump.bin> <weight.tiled.bin> <act.bin> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s10(&args[2], &args[3], &args[4], &args[5]);
         }
         _ => {
-            eprintln!("usage: qwen3-asr run <llm> <mmproj> <wav>... | serve <llm> <mmproj> [--port N] | kp-gen <llm> <mmproj> [out.bin] [--all] | probe | s12-mel | s12-enc | s13-ops | s13-decode | s16-diff | s26-verify | s26-tap | s11-sha | s11-tile | s10");
+            qwen3_asr::elog!("usage: qwen3-asr run <llm> <mmproj> <wav>... | serve <llm> <mmproj> [--port N] | kp-gen <llm> <mmproj> [out.bin] [--all] | probe | s12-mel | s12-enc | s13-ops | s13-decode | s16-diff | s26-verify | s26-tap | s11-sha | s11-tile | s10");
             std::process::exit(1);
         }
     }

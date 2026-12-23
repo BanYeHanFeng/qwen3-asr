@@ -382,15 +382,27 @@ impl Session {
         }
         if std::env::var("QAS_PROF").is_ok() {
             let p = unsafe { self.msg.base.add(slot_offset + msg_len) as *const u32 };
+            let ts = crate::clock::stamp();
             for i in 0..rsp.n_ops as usize {
                 let d = unsafe { std::slice::from_raw_parts(p.add(i * 12), 4) };
-                eprintln!("prof {} {} {} {} {}", self.seq, i, d[0], d[1], d[3].wrapping_sub(d[2]));
+                crate::log::emit_at(
+                    &ts,
+                    "prof",
+                    &[
+                        ("seq", crate::log::num(self.seq)),
+                        ("idx", crate::log::num(i)),
+                        ("opcode", crate::log::num(d[0])),
+                        ("usecs", crate::log::num(d[1])),
+                        ("cycles", crate::log::num(d[3].wrapping_sub(d[2]))),
+                    ],
+                );
             }
         }
         if self.trace_n > 0 {
             // 逐线程事件环：紧跟在 n_ops × sizeof(htp_prof_desc)=48 B 之后，每线程 trace_n × 8 B
             let base = unsafe { self.msg.base.add(slot_offset + msg_len + 48 * n_ops as usize) as *const u8 };
             let nth = self.hw.n_threads as usize;
+            let ts = crate::clock::stamp();
             for t in 0..nth {
                 let cnt = (rsp.n_traces[t] as usize).min(self.trace_n as usize);
                 for i in 0..cnt {
@@ -400,7 +412,18 @@ impl Session {
                     let cyc = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
                     let id = u16::from_le_bytes([e[4], e[5]]);
                     let info = u16::from_le_bytes([e[6], e[7]]);
-                    eprintln!("tr {} {} {} {} {} {}", self.seq, t, i, id, info, cyc);
+                    crate::log::emit_at(
+                        &ts,
+                        "tr",
+                        &[
+                            ("seq", crate::log::num(self.seq)),
+                            ("thread", crate::log::num(t)),
+                            ("i", crate::log::num(i)),
+                            ("id", crate::log::num(id)),
+                            ("info", crate::log::num(info)),
+                            ("cycles", crate::log::num(cyc)),
+                        ],
+                    );
                 }
             }
         }

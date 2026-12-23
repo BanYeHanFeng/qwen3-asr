@@ -36,7 +36,7 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 
 | 命令 | 用途 |
 |---|---|
-| `run <llm> <mmproj> <audio>... [--max-tokens 512] [--out text] [--hotwords T]` | CLI 端到端。stdout = 文本（多文件 `path\ttext`），stderr = 诊断 + `raw: language xx<asr_text>…` |
+| `run <llm> <mmproj> <audio>... [--max-tokens 512] [--out text] [--hotwords T]` | CLI 端到端。stdout = 文本（多文件 `path\ttext`），stderr = JSONL 诊断（`event":"log"` 的 `msg` 里有 `raw: language xx<asr_text>…`） |
 | `serve <llm> <mmproj> [--host] [--port 8080] [--max-tokens N] [--hotwords T \| --hotwords-file F]` | HTTP：`POST /v1/audio/transcriptions`（multipart `file` → `{"text":…}`）、`GET /health`；单请求串行；首个转写请求才加载模型；不给 gguf 取 `$QWEN3_ASR_MODELS` |
 | `probe` | session 指纹：8 线程 / hvx 6 / hmx 1 / vtcm 8 MB / max_vmem |
 | `s13-ops <gguf> <enc\|prefill:L\|decode:L\|verify\|draft-inject\|draft-inject8\|draft-main:L> <out.txt>` | 只构图落 op 表（host 可跑），配 `tools/opdiff.py` / `conndiff.py`；打印 `<图>: N tensors, M ops, compute B`（冒烟门读它） |
@@ -66,9 +66,10 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - **Android 目标的 `std::env::temp_dir()` 就是 `/data/local/tmp`**，容器里没这个目录 → 上传音频落盘就 500：unit 里给 `Environment=TMPDIR=/tmp/qwen3-asr` + `ExecStartPre=/bin/mkdir -p`。
 - 非 16k 单声道 wav 才需要 PATH 里有 ffmpeg/ffprobe（wav 直接读）。
 - 热词：`--hotwords-file`（JSON `{"words":[…],"context":"…"}`，每请求重读、改文件即生效，解析失败只告警并按无热词处理）；注入点照官方 `_build_messages`。
-- **日志（stderr/stdout 同落 `/var/log/qwen3-asr/qwen3-asr.log`）**：每行前缀本地时间戳 `2026-12-23 22:41:38.250 `（`src/clock.rs`；偏移取 `$TZ` → `/etc/localtime` 的 TZif footer（如 `CST-8`），无 DST 规则，解析不了退 UTC；日志一律走 `elog!` 宏，`prof`/`tr` 机器行保持裸格式）。
-  serve 每请求**一行状态行**（`/health` 不打）：`serve: POST /v1/audio/transcriptions → 200 328.4 ms (read 1.2 resp 0.1) | #41 44044 B → 文本（ctx 44 字）| write 0.1 prep 0.3 transcribe 162.8 ms`。
-  总耗时含读请求体与回包（客户端口径）；`#N` = 进程内请求序号（与 /tmp 落盘名 `qwen3asr-srv-<pid>-<N>` 一致）；400/404/500 与跳过也出状态行（`error: …` / `跳过（…）`），respond 失败单独记一行；转写文本里的换行写成 `\n` 保证一条请求一行。
+- **日志一律 JSONL**（stderr，同落 `/var/log/qwen3-asr/qwen3-asr.log`；`src/log.rs`）：一行一个 JSON 对象 `{"ts":"YYYY-MM-DD HH:MM:SS.mmm","event":"…",…}`，`ts` 是本地时间（`src/clock.rs`；偏移取 `$TZ` → `/etc/localtime` 的 TZif footer（如 `CST-8`），无 DST 规则，解析不了退 UTC）。
+  `event`：`log` = 诊断文本，整条消息在 `msg` 里（走 `elog!` 宏，CLI 的 usage/warn 同）；`serve.request` = 每请求状态行（见下）；`prof` / `tr` = QAS_PROF / QAS_TRACE 机器行，字段化（`seq/idx/opcode/usecs/cycles`、`seq/thread/i/id/info/cycles`，一次 submit 的这批共用同一个 `ts`）。
+  serve 每请求一行 `serve.request`（`/health` 不打）：`{"ts":"2026-12-23 22:41:38.250","event":"serve.request","method":"POST","path":"/v1/audio/transcriptions","status":200,"ms":328.4,"read_ms":1.2,"resp_ms":0.1,"id":41,"bytes":44044,"text":"…","ctx":44,"write_ms":0.1,"prep_ms":0.3,"transcribe_ms":162.8}`。
+  `ms` 总耗时含读请求体与回包（客户端口径）；`id` = 进程内请求序号（与 /tmp 落盘名 `qwen3asr-srv-<pid>-<N>` 一致）；400/404/500 与跳过也出状态行（`error` / `skip` 字段，读请求失败时 `method`/`path` 为 null），respond 失败单独记一行；`text` 走 JSON 转义（换行 = `\n`）保证一条请求一行。
 
 ## 3. 复现 / 验收
 
@@ -80,9 +81,9 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - **CER 主集（唯一评测集）**：`python3 eval/speechio_zh00019/run_cer.py manifest_pair.tsv hyp.jsonl`（HTTP 打 serve；norm = NFKC + 小写 + 只留字母数字）；日常门跑前 100 条（~170 s），收尾跑全量 308。
   判据 **CER 同档 + 逐条 hyp diff 存档**（verify 与 decode 内核不同，近 tie 必翻字，0.62%/token）。
 - **延迟分布 / 内存 / 全量 CER**：`python3 tools/bench.py serve <url> <manifest_pair.tsv> <out.jsonl>`（`api` 同口径打云端 `qwen-audio-3.1-asr-flash`，`sum` 只重算）→ mean / P50 / P95、RTF、CER、RSS/VmHWM 与 device 占用率（env `DEVICE_MIB` 覆盖，含 draft 给 2039）。
-- **逐 op profiler（env 门控，不开零开销）**：`QAS_PROF=1 … 2> prof.err` → 每行 `prof <seq> <idx> <opcode> <usecs> <cycles>`（6 字段，按 opcode 自己聚合）。
+- **逐 op profiler（env 门控，不开零开销）**：`QAS_PROF=1 … 2> prof.err` → 每行 `{"ts":…,"event":"prof","seq":…,"idx":…,"opcode":…,"usecs":…,"cycles":…}`（按 opcode 自己聚合）。
 - **host 侧逐段计时**：`QAS_TIME=1` → verify（run / copy / argmax）、draft（run / copy / topk）各一段；serve 每请求一行 `write / prep / transcribe ms`，`run` 每条 `mel X ms`。
-- **skel 事件 trace**：`QAS_TRACE=<每线程事件数>`（走 skel `HTP_PROF_TRACE`；id 见 `htp/htp-ops.h::HTP_TRACE_EVT_*`）。DMA 事件多且写开销 ~0.4 µs → **配 `QAS_OPS=1,2,3` 用，只看 cycles（2.1 GHz），别用 wall 判时延**。
+- **skel 事件 trace**：`QAS_TRACE=<每线程事件数>`（走 skel `HTP_PROF_TRACE`；id 见 `htp/htp-ops.h::HTP_TRACE_EVT_*`）→ 每事件一行 `{"ts":…,"event":"tr","seq":…,"thread":…,"i":…,"id":…,"info":…,"cycles":…}`。DMA 事件多且写开销 ~0.4 µs → **配 `QAS_OPS=1,2,3` 用，只看 cycles（2.1 GHz），别用 wall 判时延**。
 - **投机解码诊断**：`QAS_SPEC_DBG=1`（每轮 `[dbg] k <接受>/7 | accept … ms` + 拒绝位置 `[rej] pos <i> rank <真值在 draft top-K 里的排名，-1 = 不在候选> chose <选中候选下标>`）、`QAS_SEL_DBG=1`（每位置 `[sel] <i> <truth> <id:unary:dot …>`，离线扫 selector 权重/α 用）、`QAS_DRAFT_DBG=1`、`QAS_TIME=1`（另出 `[time2] verify prep <x> submit <y> ms n_kv <z>`）。
 - **对拍参考**：`tools/ggufref.py`+`llmref.py`（numpy 参考，`--taps DIR` 出 3 路 tap）、`tools/draftref.py`、`tools/opdiff.py`、`tools/conndiff.py`、`tools/bdump.py`。
 
