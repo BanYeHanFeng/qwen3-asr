@@ -80,7 +80,7 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - **逐 op profiler（env 门控，不开零开销）**：`QAS_PROF=1 … 2> prof.err` → 每行 `prof <seq> <idx> <opcode> <usecs> <cycles>`（6 字段，按 opcode 自己聚合）。
 - **host 侧逐段计时**：`QAS_TIME=1` → verify（run / copy / argmax）、draft（run / copy / topk）各一段；serve 每请求一行 `write / prep / transcribe ms`，`run` 每条 `mel X ms`。
 - **skel 事件 trace**：`QAS_TRACE=<每线程事件数>`（走 skel `HTP_PROF_TRACE`；id 见 `htp/htp-ops.h::HTP_TRACE_EVT_*`）。DMA 事件多且写开销 ~0.4 µs → **配 `QAS_OPS=1,2,3` 用，只看 cycles（2.1 GHz），别用 wall 判时延**。
-- **投机解码诊断**：`QAS_SPEC_DBG=1` / `QAS_DRAFT_DBG=1`（每轮 accept | taps | inject 分段时延 + 接受率统计）。
+- **投机解码诊断**：`QAS_SPEC_DBG=1`（每轮 `[dbg] k <接受>/7 | accept … ms` + 拒绝位置 `[rej] pos <i> rank <真值在 draft top-K 里的排名，-1 = 不在候选> chose <选中候选下标>`）、`QAS_SEL_DBG=1`（每位置 `[sel] <i> <truth> <id:unary:dot …>`，离线扫 selector 权重/α 用）、`QAS_DRAFT_DBG=1`、`QAS_TIME=1`（另出 `[time2] verify prep <x> submit <y> ms n_kv <z>`）。
 - **对拍参考**：`tools/ggufref.py`+`llmref.py`（numpy 参考，`--taps DIR` 出 3 路 tap）、`tools/draftref.py`、`tools/opdiff.py`、`tools/conndiff.py`、`tools/bdump.py`。
 
 ## 4. 路径速查
@@ -134,6 +134,9 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - 热路径别 `chunks_exact(4)` 逐元素解 f32（整块 memcpy，`llm.rs::f32_block`）；`chunks_exact(8)` 展开也不向量化 → argmax 手写 NEON（16 元素/轮 + `vceqq` 找首个相等）、`top_k` 用「64 元素块 max（NEON）+ 只对 top-K 块精确插入」。**这套已够快，别动**（`src/llm.rs` tests 有对拍单测）；
   实测被否：argmax 单趟（4 lane 带下标）慢 3×（0.5–0.9 → 2.2 ms）、top_k 块排序早停慢（0.3–1.2 → 2.6–3.5 ms）。
 - `audio::prepare` **先直接 `wav::read_wav`**（16k 单声道 s16 命中就不 spawn ffprobe）。mel 按帧并行（f64）；DFT 矩阵 k 行交错 f32 双 lane + filterbank 双 m 并行（f32→f64 无损、累加序不变）→ **bitwise 完全相同**（`mel::dft_power` 单测 + 8 条 wav 逐字节 + 全量 308 hyp 0 差），`s12-mel` 32.6 → 20.2 ms、`run` 里 mel 16.5 ms；换 FFT 还能到 ~5 ms 但改数值。
+- **投机解码上限复核（2026-12-23，308 全量）**：`dflash.block_size=8` 写死在 gguf 元数据（不能扩块，mask 输入就是按 8 训的）；selector 打分 `unary + α·dot` 离线扫 α∈[0,2] 峰值就在 α=1（E[k] 5.34；α=0 = 逐位置 argmax 4.20），`SEL_K` 16→32 E[k] 5.342→5.338 无变化（真值不在 top-16 的拒绝仅 4.7%）；verify `n_kv` 256 与 512 的 submit 都是 28.51 ms（FA 不是瓶颈，KV 档位随便调没意义）。
+  实测轮成本：verify 28.5 提交 + prep 0.88 + copy 0.6 + argmax 0.6 ms，draft run 10.55 + copy 0.5 + topk 0.6，inject 2.2，selector 0.3 → 每轮 ~46 ms 出 6.3 token（E[k] 5.34 + anchor）= 7.2 ms/token；权重流口径 verify 973 MB/28.5 ms ≈ 34 GB/s（HMX f16），draft 322 MB/10.55 ms ≈ 30 GB/s —— 两头都贴带宽，剩下能抠的只有 host 零点几 ms。
+  做掉的两处 host 小修：draft block `block_top` 不再拷/算 row 0（anchor 自己的 logits 没人看，只搬 row 1..7）；接受后 `taps(k+1)` 只读用得上的行。全量 308 CER 3.44%（446 edit）与改前相同；同日 308 wall 141 s（改前，带 `QAS_SPEC_DBG` 打印）/ 147 s（改后，无打印）≈ 12-20 的 131 s +8%，verify submit 同步从 24.8 涨到 28.5，是环境（温度）不是改动。
 - **投机循环的 host 段已经到底**（每轮 ~3 ms，占 8%）：draft 10.2（device 9.5 + copy 0.3 + topk 0.4）、verify 27.5（device 27.0 + copy 0.6–1.2 + argmax 0.4–0.9）、inject 2.0（accept + taps ~1.1 + 提交 0.9）。
   被否：inject 并进 draft main 图（一次 submit 往返只 ~0.3 ms，wall 没省）。
 - 诊断 dump 时的 `num_threads` / 单 op 提交会引入 1e-7 级假差异 → **别拿单 op 提交判确定性**。

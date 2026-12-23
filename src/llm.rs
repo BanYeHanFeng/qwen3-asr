@@ -384,6 +384,7 @@ impl LlmDev {
     }
 
     fn verify_run(&mut self, sess: &mut Session, tokens: &[i32], pos: u32) {
+        let tt = std::time::Instant::now();
         let n_in = tokens.len();
         let m = graph::LLM_VERIFY_M;
         assert!(n_in > 0 && n_in as u32 <= m, "verify 行数 {n_in} 超范围");
@@ -426,7 +427,12 @@ impl LlmDev {
             io[ko + i * 8..ko + i * 8 + 8].copy_from_slice(&v);
             io[vo + i * 8..vo + i * 8 + 8].copy_from_slice(&v);
         }
+        let prep = tt.elapsed().as_secs_f64() * 1e3;
+        let tq = std::time::Instant::now();
         self.verifies[&n_kv].1.run(sess);
+        if std::env::var("QAS_TIME").is_ok() {
+            eprintln!("  [time2] verify prep {prep:.2} submit {:.2} ms n_kv {n_kv}", tq.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     /// decode 一步：token 在位置 pos（KV 已到 pos）。
@@ -491,6 +497,8 @@ fn f32_block(s: &[u8]) -> &[f32] {
 
 /// selector 的候选数（draft gguf 的 `dflash.selector_top_k`）。
 pub const SEL_K: usize = 16;
+/// selector 的秩（`dflash.selector_rank`；predecessor / successor 两张表的行宽）。
+pub const SEL_RANK: usize = 256;
 
 /// 一行 logits 的 top-K（值降序、值相等时下标升序）：块 max（NEON）+ 只对候选块精确插入。
 pub fn top_k(v: &[f32], k: usize) -> Vec<(f32, i32)> {
@@ -790,6 +798,20 @@ pub fn add_draft_weights(ws: &mut graph::WeightSet, draft: &str) {
     expand_conv_bases(ws, draft);
 }
 
+/// selector 表（`[151936, 256]` Q8_0 原样）里取一行 `id` → 256 个 f32。
+fn sel_row(tab: &[u8], id: usize) -> Vec<f32> {
+    let rb = SEL_RANK / 32 * 34;
+    let s = &tab[id * rb..(id + 1) * rb];
+    let mut out = vec![0f32; SEL_RANK];
+    for b in 0..SEL_RANK / 32 {
+        let sc = half_to_f32(u16::from_le_bytes([s[b * 34], s[b * 34 + 1]]));
+        for j in 0..32 {
+            out[b * 32 + j] = s[b * 34 + 2 + j] as i8 as f32 * sc;
+        }
+    }
+    out
+}
+
 pub struct DraftDev {
     pub w: Buffer,
     pub c: Buffer,
@@ -944,14 +966,16 @@ impl DraftDev {
         self.block_run(sess, tokens, pos0);
         let t_run = t0.elapsed().as_secs_f64() * 1e3;
         let w = graph::D_VOCAB as usize;
-        let n = m * w;
         let t1 = std::time::Instant::now();
-        // 一次 memcpy 拉进本地再求 top-K（rpcmem 上逐元素扫 8×608 KB 慢）
+        // 一次 memcpy 拉进本地再求 top-K（rpcmem 上逐元素扫 608 KB 慢）。
+        // row 0 是 anchor 自己的 logits（谁都不看）→ 只搬 row 1..m，top[0] 留空占位。
         self.logits_buf.clear();
-        self.logits_buf.extend_from_slice(f32_block(&self.io.as_slice()[graph::D_IO_LOGITS as usize..][..n * 4]));
+        let lo = graph::D_IO_LOGITS as usize + w * 4;
+        self.logits_buf.extend_from_slice(f32_block(&self.io.as_slice()[lo..][..(m - 1) * w * 4]));
         let t_copy = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = std::time::Instant::now();
-        let top = self.logits_buf.chunks_exact(w).take(m).map(|r| top_k(r, SEL_K)).collect();
+        let top: Vec<Vec<(f32, i32)>> =
+            std::iter::once(Vec::new()).chain(self.logits_buf.chunks_exact(w).map(|r| top_k(r, SEL_K))).collect();
         let go = graph::D_IO_GATE as usize;
         let gate = (0..m).map(|i| f32_block(&self.io.as_slice()[go + i * 256 * 4..][..256 * 4]).to_vec()).collect();
         if dbg {
@@ -998,53 +1022,48 @@ impl DraftDev {
     }
 
     /// dflash2 selector 的贪心格子行走（对照 llama.cpp `common_speculative_impl_draft_dflash2::draft`）：
-    /// 每个位置 i（1..8）在 top-16 候选上打分 `unary[k] + successor[cand_k]·(predecessor[prev] * gate[i])`，
+    /// 每个位置 i（1..8）在 top-K 候选上打分 `unary[k] + successor[cand_k]·(predecessor[prev] * gate[i])`，
     /// 取 argmax 的候选作为该位置的 draft token，并作为下一位置的 predecessor。
     pub fn selector_walk(&self, top: &[Vec<(f32, i32)>], gate: &[Vec<f32>], anchor: i32) -> Vec<i32> {
-        const K: usize = SEL_K;
-        const RANK: usize = 256;
-        let rb = RANK / 32 * 34;
-        let row = |tab: &[u8], id: usize| -> Vec<f32> {
-            let s = &tab[id * rb..(id + 1) * rb];
-            let mut out = vec![0f32; RANK];
-            for b in 0..RANK / 32 {
-                let sc = half_to_f32(u16::from_le_bytes([s[b * 34], s[b * 34 + 1]]));
-                for j in 0..32 {
-                    out[b * 32 + j] = s[b * 34 + 2 + j] as i8 as f32 * sc;
-                }
-            }
-            out
-        };
         let m = top.len();
         let mut out = Vec::with_capacity(m - 1);
-        let mut prev_emb = row(&self.sel_prev, anchor as usize);
-        let mut prev_cands: Vec<i32> = Vec::new();
-        let mut prev_idx = 0usize;
+        let mut prev = anchor;
         for i in 1..m {
-            let t = &top[i];
-            let cands: Vec<i32> = t.iter().map(|&(_, j)| j).collect();
-            if i > 1 {
-                prev_emb = row(&self.sel_prev, prev_cands[prev_idx] as usize);
-            }
-            let gt = &gate[i];
-            let cond: Vec<f32> = (0..RANK).map(|r| prev_emb[r] * gt[r]).collect();
+            let sc = self.pos_scores(&top[i], &gate[i], prev);
             let mut best = (f32::MIN, 0usize);
-            for k in 0..K {
-                let s = row(&self.sel_next, cands[k] as usize);
-                let mut dot = 0f32;
-                for r in 0..RANK {
-                    dot += s[r] * cond[r];
-                }
-                let sc = dot + t[k].0;
-                if sc > best.0 {
-                    best = (sc, k);
+            for (k, &(_, u, dot)) in sc.iter().enumerate() {
+                let v = u + dot;
+                if v > best.0 {
+                    best = (v, k);
                 }
             }
-            prev_cands = cands;
-            prev_idx = best.1;
-            out.push(prev_cands[prev_idx]);
+            prev = sc[best.1].0;
+            out.push(prev);
         }
         out
+    }
+
+    /// 一个位置的候选打分：`(id, unary, dot)`，dot = successor[id]·(predecessor[prev] * gate)。
+    fn pos_scores(&self, t: &[(f32, i32)], gate_i: &[f32], prev_id: i32) -> Vec<(i32, f32, f32)> {
+        let p = sel_row(&self.sel_prev, prev_id as usize);
+        let cond: Vec<f32> = (0..SEL_RANK).map(|r| p[r] * gate_i[r]).collect();
+        t.iter()
+            .map(|&(u, id)| {
+                let s = sel_row(&self.sel_next, id as usize);
+                let mut dot = 0f32;
+                for r in 0..SEL_RANK {
+                    dot += s[r] * cond[r];
+                }
+                (id, u, dot)
+            })
+            .collect()
+    }
+
+    /// 诊断（`QAS_SEL_DBG`）：每个位置的候选打分，`chosen` = 本次实际选出的 draft token。
+    pub fn selector_scores(&self, top: &[Vec<(f32, i32)>], gate: &[Vec<f32>], anchor: i32, chosen: &[i32]) -> Vec<Vec<(i32, f32, f32)>> {
+        (1..top.len())
+            .map(|i| self.pos_scores(&top[i], &gate[i], if i == 1 { anchor } else { chosen[i - 2] }))
+            .collect()
     }
 }
 #[cfg(test)]

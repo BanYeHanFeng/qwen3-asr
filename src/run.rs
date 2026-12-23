@@ -148,9 +148,23 @@ impl Asr {
             if done {
                 break;
             }
-            // 本轮接受的位置 pos..pos+k 的 target tap → draft KV
+            if std::env::var("QAS_SPEC_DBG").is_ok() && k < d.len() {
+                // 拒绝位置 k：真实 token（verify argmax）在 draft top-K 候选里的排名（-1 = 不在候选里）
+                let cand = &dtop[k + 1];
+                let rank = cand.iter().position(|&(_, id)| id == am[k]).map_or(-1i32, |p| p as i32);
+                let chose = cand.iter().position(|&(_, id)| id == d[k]).map_or(-1i32, |p| p as i32);
+                eprintln!("  [rej] pos {} rank {rank} chose {chose}", k + 1);
+            }
+            if std::env::var("QAS_SEL_DBG").is_ok() {
+                let sc = self.draft.as_ref().unwrap().selector_scores(&dtop, &gate, anchor, &d);
+                for (idx, cs) in sc.iter().enumerate() {
+                    let s: Vec<String> = cs.iter().map(|(id, u, dot)| format!("{id}:{u:.2}:{dot:.2}")).collect();
+                    eprintln!("  [sel] {} {} {}", idx + 1, am[idx], s.join(" "));
+                }
+            }
             let t_after_acc = t.elapsed().as_secs_f64() * 1e3;
-            let tp = self.dev.taps(graph::D_BLK);
+            // 本轮接受的位置 pos..pos+k 的 target tap → draft KV（只读用得上的 k+1 行）
+            let tp = self.dev.taps((k + 1) as u32);
             let t_after_taps = t.elapsed().as_secs_f64() * 1e3;
             let nr = k + 1;
             {
@@ -161,7 +175,8 @@ impl Asr {
             inj_ms += t_inj;
             if std::env::var("QAS_SPEC_DBG").is_ok() {
                 eprintln!(
-                    "  [dbg] accept {:.2} | taps {:.2} | inject {:.2} ms",
+                    "  [dbg] k {k}/{} | accept {:.2} | taps {:.2} | inject {:.2} ms",
+                    d.len(),
                     t_after_acc,
                     t_after_taps - t_after_acc,
                     t_inj - t_after_taps
