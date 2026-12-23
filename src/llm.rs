@@ -375,7 +375,7 @@ impl LlmDev {
         let t3 = std::time::Instant::now();
         let r = self.logits_buf.chunks_exact(w).take(n_in).map(|row| argmax(row) as i32).collect();
         if dbg {
-            eprintln!(
+            crate::elog!(
                 "  [time] verify run {t_run:.2} copy {t_copy:.2} argmax {:.2} ms",
                 t3.elapsed().as_secs_f64() * 1e3
             );
@@ -431,7 +431,7 @@ impl LlmDev {
         let tq = std::time::Instant::now();
         self.verifies[&n_kv].1.run(sess);
         if std::env::var("QAS_TIME").is_ok() {
-            eprintln!("  [time2] verify prep {prep:.2} submit {:.2} ms n_kv {n_kv}", tq.elapsed().as_secs_f64() * 1e3);
+            crate::elog!("  [time2] verify prep {prep:.2} submit {:.2} ms n_kv {n_kv}", tq.elapsed().as_secs_f64() * 1e3);
         }
     }
 
@@ -979,7 +979,7 @@ impl DraftDev {
         let go = graph::D_IO_GATE as usize;
         let gate = (0..m).map(|i| f32_block(&self.io.as_slice()[go + i * 256 * 4..][..256 * 4]).to_vec()).collect();
         if dbg {
-            eprintln!(
+            crate::elog!(
                 "  [time] draft run {t_run:.2} copy {t_copy:.2} topk {:.2} ms",
                 t2.elapsed().as_secs_f64() * 1e3
             );

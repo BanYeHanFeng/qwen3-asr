@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod clock;
 pub mod detok;
 pub mod enc;
 pub mod fastrpc;
@@ -18,3 +19,9 @@ pub mod sha256;
 pub mod tile;
 pub mod tokenizer;
 pub mod wav;
+
+/// 带本地时间戳的日志（stderr）。
+#[macro_export]
+macro_rules! elog {
+    ($($t:tt)*) => { eprintln!("{} {}", $crate::clock::stamp(), format_args!($($t)*)) };
+}

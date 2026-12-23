@@ -508,7 +508,7 @@ fn cmd_run(args: &[String]) {
     for f in files {
         let prep = qwen3_asr::audio::prepare(f);
         if let Some(why) = prep.skip {
-            eprintln!("run: {f}: 跳过（{why}）");
+            qwen3_asr::elog!("run: {f}: 跳过（{why}）");
             println!("{}", if multi { format!("{f}\t") } else { String::new() });
             continue;
         }
@@ -516,7 +516,7 @@ fn cmd_run(args: &[String]) {
         let mut texts: Vec<String> = Vec::new();
         for (ci, chunk) in prep.chunks.iter().enumerate() {
             if prep.chunks.len() > 1 {
-                eprintln!("run: {f}: 段 {ci}/{} ({:.2} s)", prep.chunks.len(), chunk.len() as f64 / 16000.0);
+                qwen3_asr::elog!("run: {f}: 段 {ci}/{} ({:.2} s)", prep.chunks.len(), chunk.len() as f64 / 16000.0);
             }
             let (_ids, raw) = asr.transcribe(chunk, max_tokens, &hotwords);
             texts.push(qwen3_asr::run::body(&raw));

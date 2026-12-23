@@ -244,7 +244,7 @@ impl Session {
             (drv.remote_handle64_control)(handle, DSPRPC_CONTROL_LATENCY, &mut lat as *mut _ as *mut c_void, 8)
         };
         if err != 0 {
-            eprintln!("warn: latency control failed: 0x{err:08x}");
+            crate::elog!("warn: latency control failed: 0x{err:08x}");
         }
 
         // 7. dspqueue

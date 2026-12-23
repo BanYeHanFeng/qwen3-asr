@@ -37,43 +37,83 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
         (None, Some(t)) => format!("热词 {t:?}"),
         (None, None) => "无热词".to_string(),
     };
-    eprintln!("serve: http://{}:{}/v1/audio/transcriptions（max-tokens {}，{hw}，单请求串行）", opts.host, opts.port, opts.max_tokens);
+    crate::elog!(
+        "serve: http://{}:{}/v1/audio/transcriptions（max-tokens {}，{hw}，单请求串行）",
+        opts.host,
+        opts.port,
+        opts.max_tokens
+    );
     let mut asr: Option<Asr> = None;
     let mut seq = 0u64;
     for conn in listener.incoming() {
         match conn {
             Ok(s) => handle(s, llm, mmproj, opts, &mut asr, &mut seq),
-            Err(e) => eprintln!("serve: accept: {e}"),
+            Err(e) => crate::elog!("serve: accept: {e}"),
         }
     }
 }
 
+/// 一个连接 = 一次请求：读请求 → 路由 → 回包 → 一行状态日志（`/health` 不打）。
+/// 状态行口径：`serve: <METHOD> <PATH> → <状态码> <总耗时> ms (read X resp Y) | <业务行>`，
+/// 总耗时含读请求体（客户端上传）与回包；业务行 = 转写的 bytes/文本/分段耗时或 error。
 fn handle(mut s: TcpStream, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut Option<Asr>, seq: &mut u64) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
-    let (status, body) = match read_request(&mut s) {
-        Err(e) => (400, json_error(&e)),
-        Ok(req) => match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => (200, r#"{"status":"ok"}"#.to_string()),
-            ("POST", "/v1/audio/transcriptions") => transcribe(&req, llm, mmproj, opts, asr, seq),
-            (m, p) => (404, json_error(&format!("no route {m} {p}"))),
-        },
+    let t0 = Instant::now();
+    let mut read_ms = 0.0;
+    let (route, status, body, note) = match read_request(&mut s) {
+        Err(e) => ("-".to_string(), 400, json_error(&e), format!("error: {e}")),
+        Ok(req) => {
+            read_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let route = format!("{} {}", req.method, req.path);
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/health") => (route, 200, r#"{"status":"ok"}"#.to_string(), String::new()),
+                ("POST", "/v1/audio/transcriptions") => {
+                    let (st, bd, nt) = transcribe(&req, llm, mmproj, opts, asr, seq);
+                    (route, st, bd, nt)
+                }
+                (m, p) => {
+                    let e = format!("no route {m} {p}");
+                    (route, 404, json_error(&e), format!("error: {e}"))
+                }
+            }
+        }
     };
-    if let Err(e) = respond(&mut s, status, &body) {
-        eprintln!("serve: respond: {e}");
+    let t_resp = Instant::now();
+    let r = respond(&mut s, status, &body);
+    let resp_ms = t_resp.elapsed().as_secs_f64() * 1e3;
+    if let Err(e) = r {
+        crate::elog!("serve: respond: {e}");
+    }
+    if !note.is_empty() {
+        crate::elog!(
+            "serve: {route} → {status} {:.1} ms (read {read_ms:.1} resp {resp_ms:.1}) | {note}",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
     }
 }
 
-fn transcribe(req: &Request, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut Option<Asr>, seq: &mut u64) -> (u16, String) {
+/// 转写：返回 (状态码, 响应体, 业务日志行)。
+fn transcribe(
+    req: &Request,
+    llm: &str,
+    mmproj: &str,
+    opts: &ServeOpts,
+    asr: &mut Option<Asr>,
+    seq: &mut u64,
+) -> (u16, String, String) {
     let ct = req.headers.get("content-type").cloned().unwrap_or_default();
     let Some((ext, bytes)) = multipart_file(&ct, &req.body) else {
-        return (400, json_error("multipart/form-data 里没有 file 字段"));
+        let e = "multipart/form-data 里没有 file 字段";
+        return (400, json_error(e), format!("error: {e}"));
     };
     *seq += 1;
+    let id = *seq;
     let t0 = Instant::now();
-    let tmp = format!("{}/qwen3asr-srv-{}-{}.{ext}", std::env::temp_dir().display(), std::process::id(), seq);
+    let tmp = format!("{}/qwen3asr-srv-{}-{}.{ext}", std::env::temp_dir().display(), std::process::id(), id);
     if let Err(e) = std::fs::write(&tmp, &bytes) {
-        return (500, json_error(&format!("write {tmp}: {e}")));
+        let e = format!("write {tmp}: {e}");
+        return (500, json_error(&e), format!("error: {e}"));
     }
     let t_write = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
@@ -81,8 +121,7 @@ fn transcribe(req: &Request, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mu
     let _ = std::fs::remove_file(&tmp);
     let t_prep = t1.elapsed().as_secs_f64() * 1e3;
     if let Some(why) = &prep.skip {
-        eprintln!("serve: {} bytes → 跳过（{why}）", bytes.len());
-        return (200, json_text(""));
+        return (200, json_text(""), format!("#{id} {} B → 跳过（{why}）", bytes.len()));
     }
     let asr = asr.get_or_insert_with(|| Asr::new(llm, mmproj));
     let ctx = context_text(opts);
@@ -94,13 +133,13 @@ fn transcribe(req: &Request, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mu
     }
     let t_tr = t2.elapsed().as_secs_f64() * 1e3;
     let text = run::join_texts(&texts);
-    eprintln!(
-        "serve: {} bytes → {}（ctx {} 字）| write {t_write:.1} prep {t_prep:.1} transcribe {t_tr:.1} ms",
+    let note = format!(
+        "#{id} {} B → {}（ctx {} 字）| write {t_write:.1} prep {t_prep:.1} transcribe {t_tr:.1} ms",
         bytes.len(),
-        text,
+        run::flat(&text),
         ctx.chars().count()
     );
-    (200, json_text(&text))
+    (200, json_text(&text), note)
 }
 
 struct Request {

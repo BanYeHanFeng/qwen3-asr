@@ -48,13 +48,13 @@ impl Asr {
         let dev = LlmDev::new(&mut sess, llm);
         let enc = EncoderDev::new(&mut sess, mmproj, &kp);
         let dev_mib = (dev.w.size + dev.c.size + dev.io.size + dev.kv.size + enc.w.size + enc.c.size + enc.io.size) / (1024 * 1024);
-        eprintln!("load {:.0} ms | {} | device {dev_mib} MiB", t.elapsed().as_secs_f64() * 1e3, dev.info());
+        crate::elog!("load {:.0} ms | {} | device {dev_mib} MiB", t.elapsed().as_secs_f64() * 1e3, dev.info());
         let tokens = Gguf::open(llm).tokens;
         let detok = Detok::new(tokens.clone());
         let tok = Tokenizer::new(tokens);
         let draft = std::env::var("QWEN3_ASR_DRAFT").ok().map(|p| {
             let d = DraftDev::new(&mut sess, &p, llm, &dev.w);
-            eprintln!("{}", d.info());
+            crate::elog!("{}", d.info());
             d
         });
         Asr { sess, dev, enc, detok, tok, draft }
@@ -73,7 +73,7 @@ impl Asr {
         // prefix 相同的请求里 [0, pre) 行的 target tap 逐字节相同 → 两套 KV 的前缀段都留着，只补 tail。
         let pre = self.dev.last_prefix;
         let tail = n_rows - pre;
-        eprintln!(
+        crate::elog!(
             "prompt {n_rows} rows (bucket {}, 前缀缓存 {pre} → 算 {tail} 行 / 桶 {}) n_audio {}, ctx {} | prefill {pre_ms:.1} ms | spec on",
             LlmDev::bucket(n_rows),
             LlmDev::bucket(tail),
@@ -153,13 +153,13 @@ impl Asr {
                 let cand = &dtop[k + 1];
                 let rank = cand.iter().position(|&(_, id)| id == am[k]).map_or(-1i32, |p| p as i32);
                 let chose = cand.iter().position(|&(_, id)| id == d[k]).map_or(-1i32, |p| p as i32);
-                eprintln!("  [rej] pos {} rank {rank} chose {chose}", k + 1);
+                crate::elog!("  [rej] pos {} rank {rank} chose {chose}", k + 1);
             }
             if std::env::var("QAS_SEL_DBG").is_ok() {
                 let sc = self.draft.as_ref().unwrap().selector_scores(&dtop, &gate, anchor, &d);
                 for (idx, cs) in sc.iter().enumerate() {
                     let s: Vec<String> = cs.iter().map(|(id, u, dot)| format!("{id}:{u:.2}:{dot:.2}")).collect();
-                    eprintln!("  [sel] {} {} {}", idx + 1, am[idx], s.join(" "));
+                    crate::elog!("  [sel] {} {} {}", idx + 1, am[idx], s.join(" "));
                 }
             }
             let t_after_acc = t.elapsed().as_secs_f64() * 1e3;
@@ -174,7 +174,7 @@ impl Asr {
             let t_inj = t.elapsed().as_secs_f64() * 1e3;
             inj_ms += t_inj;
             if std::env::var("QAS_SPEC_DBG").is_ok() {
-                eprintln!(
+                crate::elog!(
                     "  [dbg] k {k}/{} | accept {:.2} | taps {:.2} | inject {:.2} ms",
                     d.len(),
                     t_after_acc,
@@ -195,7 +195,7 @@ impl Asr {
             pos += 1;
         }
         if n_rounds > 0 {
-            eprintln!(
+            crate::elog!(
                 "spec: {n_rounds} 轮 | 接受 {n_acc}/{n_prop} ({:.1}%) | mean len {:.2} | 发射 {} token | draft {:.1} ms/轮 verify {:.1} ms/轮 inject {:.1} ms/轮 selector {:.1} ms/轮",
                 if n_prop > 0 { 100.0 * n_acc as f64 / n_prop as f64 } else { 0.0 },
                 if n_rounds > 0 { (n_acc as f64 + n_rounds as f64) / n_rounds as f64 } else { 0.0 },
@@ -207,7 +207,7 @@ impl Asr {
             );
         }
         let text = self.detok.decode(&ids);
-        eprintln!("raw: {text}");
+        crate::elog!("raw: {}", flat(&text));
         (ids, text)
     }
 
@@ -220,7 +220,7 @@ impl Asr {
         let n_ctx = ctx.len();
         if n_ctx > room {
             ctx.truncate(room);
-            eprintln!("context {n_ctx} tokens → 截断到 {room}（桶上限 {}）", graph::LLM_MAX_L);
+            crate::elog!("context {n_ctx} tokens → 截断到 {room}（桶上限 {}）", graph::LLM_MAX_L);
         }
         let rows = prompt_rows_ctx(audio.n_audio, &ctx);
         (rows, audio, n_ctx)
@@ -237,7 +237,7 @@ impl Asr {
         let t = Instant::now();
         let mut logits = self.dev.prefill(&mut self.sess, &rows, &audio.data);
         let pre = self.dev.last_prefix;
-        eprintln!(
+        crate::elog!(
             "prompt {n_rows} rows (bucket {}, 前缀缓存 {pre} → 算 {} 行 / 桶 {}) n_audio {}, ctx {} | prefill {:.1} ms",
             LlmDev::bucket(n_rows),
             n_rows - pre,
@@ -262,10 +262,10 @@ impl Asr {
             tok = argmax(&logits) as i32;
         }
         if !ids.is_empty() {
-            eprintln!("decode {} steps: {:.2} ms/step", ids.len(), dec_ms / ids.len() as f64);
+            crate::elog!("decode {} steps: {:.2} ms/step", ids.len(), dec_ms / ids.len() as f64);
         }
         let text = self.detok.decode(&ids);
-        eprintln!("raw: {text}");
+        crate::elog!("raw: {}", flat(&text));
         (ids, text)
     }
 }
@@ -276,7 +276,7 @@ pub fn encode(enc: &mut EncoderDev, sess: &mut Session, samples: &[f32]) -> Audi
     let m = mel::mel_compute(samples);
     let mel_ms = t_mel.elapsed().as_secs_f64() * 1e3;
     let n_win = m.n_eff.div_ceil(mel::WIN_FRAMES).max(1);
-    eprintln!(
+    crate::elog!(
         "audio {:.2} s / {} samples, mel {} frames (n_len {}), mel {mel_ms:.1} ms, {n_win} window(s)",
         samples.len() as f64 / 16000.0,
         samples.len(),
@@ -291,7 +291,7 @@ pub fn encode(enc: &mut EncoderDev, sess: &mut Session, samples: &[f32]) -> Audi
         let win = mel::mel_window(&m, off);
         let t = Instant::now();
         let proj = enc.run(sess, &win, n_real);
-        eprintln!("encoder window {w}: frames {frames} -> {n_real} tokens, {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        crate::elog!("encoder window {w}: frames {frames} -> {n_real} tokens, {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         data.extend_from_slice(&proj[..n_real * graph::ENC_PROJ as usize]);
     }
     let n_audio = data.len() / graph::ENC_PROJ as usize;
@@ -315,6 +315,11 @@ pub fn prompt_rows_ctx(n_audio: usize, ctx: &[i32]) -> Vec<Row> {
     rows.extend((0..n_audio as u32).map(Row::Aud));
     rows.extend(ASR_SUFFIX.iter().map(|&t| Row::Tok(t)));
     rows
+}
+
+/// 日志里单行化（文本里万一有换行会把一行日志拆碎）。
+pub fn flat(s: &str) -> String {
+    s.replace('\n', "\\n").replace('\r', "")
 }
 
 /// 只保留 `<asr_text>` 之后的文本（A 的 wrapper 口径）；没有这个标记就原样返回。

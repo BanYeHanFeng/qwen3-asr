@@ -66,6 +66,9 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - **Android 目标的 `std::env::temp_dir()` 就是 `/data/local/tmp`**，容器里没这个目录 → 上传音频落盘就 500：unit 里给 `Environment=TMPDIR=/tmp/qwen3-asr` + `ExecStartPre=/bin/mkdir -p`。
 - 非 16k 单声道 wav 才需要 PATH 里有 ffmpeg/ffprobe（wav 直接读）。
 - 热词：`--hotwords-file`（JSON `{"words":[…],"context":"…"}`，每请求重读、改文件即生效，解析失败只告警并按无热词处理）；注入点照官方 `_build_messages`。
+- **日志（stderr/stdout 同落 `/var/log/qwen3-asr/qwen3-asr.log`）**：每行前缀本地时间戳 `2026-12-23 22:41:38.250 `（`src/clock.rs`；偏移取 `$TZ` → `/etc/localtime` 的 TZif footer（如 `CST-8`），无 DST 规则，解析不了退 UTC；日志一律走 `elog!` 宏，`prof`/`tr` 机器行保持裸格式）。
+  serve 每请求**一行状态行**（`/health` 不打）：`serve: POST /v1/audio/transcriptions → 200 328.4 ms (read 1.2 resp 0.1) | #41 44044 B → 文本（ctx 44 字）| write 0.1 prep 0.3 transcribe 162.8 ms`。
+  总耗时含读请求体与回包（客户端口径）；`#N` = 进程内请求序号（与 /tmp 落盘名 `qwen3asr-srv-<pid>-<N>` 一致）；400/404/500 与跳过也出状态行（`error: …` / `跳过（…）`），respond 失败单独记一行；转写文本里的换行写成 `\n` 保证一条请求一行。
 
 ## 3. 复现 / 验收
 

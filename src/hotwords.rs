@@ -166,13 +166,13 @@ pub fn context_from_file(path: &str) -> String {
         Ok(txt) => match context_from_json(&txt) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("serve: 热词文件 {path}: {e}");
+                crate::elog!("serve: 热词文件 {path}: {e}");
                 String::new()
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            eprintln!("serve: 读热词文件 {path}: {e}");
+            crate::elog!("serve: 读热词文件 {path}: {e}");
             String::new()
         }
     }
