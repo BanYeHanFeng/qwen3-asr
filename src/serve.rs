@@ -31,6 +31,7 @@ fn context_text(opts: &ServeOpts) -> String {
 }
 
 pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
+    let mut asr = Asr::new(llm, mmproj);
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))
         .unwrap_or_else(|e| panic!("bind {}:{}: {e}", opts.host, opts.port));
     let hw = match (&opts.hotwords_file, &opts.hotwords) {
@@ -39,16 +40,15 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
         (None, None) => "无热词".to_string(),
     };
     crate::elog!(
-        "serve: http://{}:{}/v1/audio/transcriptions（max-tokens {}，{hw}，单请求串行）",
+        "serve: 模型已加载，http://{}:{}/v1/audio/transcriptions（max-tokens {}，{hw}，单请求串行）",
         opts.host,
         opts.port,
         opts.max_tokens
     );
-    let mut asr: Option<Asr> = None;
     let mut seq = 0u64;
     for conn in listener.incoming() {
         match conn {
-            Ok(s) => handle(s, llm, mmproj, opts, &mut asr, &mut seq),
+            Ok(s) => handle(s, opts, &mut asr, &mut seq),
             Err(e) => crate::elog!("serve: accept: {e}"),
         }
     }
@@ -57,7 +57,7 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
 /// 每请求状态行（JSONL，一行一个对象，写 stderr）：`/health` 不打。
 /// 公共字段 `ts` 本地时间戳、`event` 固定 "serve.request"、`method`/`path`（读请求失败为 null）、
 /// `status`、`ms` 总耗时（含读请求体与回包）、`read_ms`/`resp_ms`；业务字段见 `Note`。
-fn handle(mut s: TcpStream, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut Option<Asr>, seq: &mut u64) {
+fn handle(mut s: TcpStream, opts: &ServeOpts, asr: &mut Asr, seq: &mut u64) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
     let t0 = Instant::now();
@@ -68,7 +68,7 @@ fn handle(mut s: TcpStream, llm: &str, mmproj: &str, opts: &ServeOpts, asr: &mut
             read_ms = t0.elapsed().as_secs_f64() * 1e3;
             let (status, body, note) = match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/health") => (200, r#"{"status":"ok"}"#.to_string(), Note::Silent),
-                ("POST", "/v1/audio/transcriptions") => transcribe(&req, llm, mmproj, opts, asr, seq),
+                ("POST", "/v1/audio/transcriptions") => transcribe(&req, opts, asr, seq),
                 (m, p) => {
                     let e = format!("no route {m} {p}");
                     (404, json_error(&e), Note::Fail(e))
@@ -139,14 +139,7 @@ impl Note {
 }
 
 /// 转写：返回 (状态码, 响应体, 状态行业务字段)。
-fn transcribe(
-    req: &Request,
-    llm: &str,
-    mmproj: &str,
-    opts: &ServeOpts,
-    asr: &mut Option<Asr>,
-    seq: &mut u64,
-) -> (u16, String, Note) {
+fn transcribe(req: &Request, opts: &ServeOpts, asr: &mut Asr, seq: &mut u64) -> (u16, String, Note) {
     let ct = req.headers.get("content-type").cloned().unwrap_or_default();
     let Some((ext, bytes)) = multipart_file(&ct, &req.body) else {
         let e = "multipart/form-data 里没有 file 字段";
@@ -168,7 +161,6 @@ fn transcribe(
     if let Some(why) = &prep.skip {
         return (200, json_text(""), Note::Skip { id, bytes: bytes.len(), why: why.clone() });
     }
-    let asr = asr.get_or_insert_with(|| Asr::new(llm, mmproj));
     let ctx = context_text(opts);
     let mut texts: Vec<String> = Vec::new();
     let t2 = Instant::now();

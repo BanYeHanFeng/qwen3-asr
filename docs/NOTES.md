@@ -37,7 +37,7 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 | 命令 | 用途 |
 |---|---|
 | `run <llm> <mmproj> <audio>... [--max-tokens 512] [--out text] [--hotwords T]` | CLI 端到端。stdout = 文本（多文件 `path\ttext`），stderr = JSONL 诊断（`event":"log"` 的 `msg` 里有 `raw: language xx<asr_text>…`） |
-| `serve <llm> <mmproj> [--host] [--port 8080] [--max-tokens N] [--hotwords T \| --hotwords-file F]` | HTTP：`POST /v1/audio/transcriptions`（multipart `file` → `{"text":…}`）、`GET /health`；单请求串行；首个转写请求才加载模型；不给 gguf 取 `$QWEN3_ASR_MODELS` |
+| `serve <llm> <mmproj> [--host] [--port 8080] [--max-tokens N] [--hotwords T \| --hotwords-file F]` | HTTP：`POST /v1/audio/transcriptions`（multipart `file` → `{"text":…}`）、`GET /health`；单请求串行；**服务启动即加载模型（eager），加载完才 bind 监听**；不给 gguf 取 `$QWEN3_ASR_MODELS` |
 | `probe` | session 指纹：8 线程 / hvx 6 / hmx 1 / vtcm 8 MB / max_vmem |
 | `s13-ops <gguf> <enc\|prefill:L\|decode:L\|verify\|draft-inject\|draft-inject8\|draft-main:L> <out.txt>` | 只构图落 op 表（host 可跑），配 `tools/opdiff.py` / `conndiff.py`；打印 `<图>: N tensors, M ops, compute B`（冒烟门读它） |
 | `s16-diff <llm> <tokens.bin> [rounds] [dec]` | 确定性门：同一 prefill 连跑 N 轮（每轮插一次 decode），逐字节比 logits 与计算 buffer，打印首个飘的 op |
