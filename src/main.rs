@@ -460,7 +460,7 @@ fn cmd_s13_ops(gguf: &str, kind: &str, l: u32, out: &str) {
 /// 热词分词门：`tok <llm.gguf> <文本>...` 打印 token id 与 decode 往返（验证 encode ↔ detok 自洽）。
 fn cmd_tok(args: &[String]) {
     if args.len() < 2 {
-        qwen3_asr::elog!("usage: qwen3-asr tok <llm.gguf> <文本>...");
+        qwen3_asr::eerr!("usage: qwen3-asr tok <llm.gguf> <文本>...");
         std::process::exit(1);
     }
     let tokens = Gguf::open(&args[0]).tokens;
@@ -473,23 +473,26 @@ fn cmd_tok(args: &[String]) {
     }
 }
 
-/// 主线 CLI：run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本]
+/// 主线 CLI：run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本] [--config 配置.json]
 /// stdout = 转写文本（单文件一行文本，多文件 `<path>\t<text>`）；诊断与含 `<asr_text>` 的原文走 stderr。
+/// 配置文件只取 `log` 段（见 config.rs）。
 fn cmd_run(args: &[String]) {
     let mut pos: Vec<&str> = Vec::new();
     let mut max_tokens = 512usize;
     let mut out: Option<&str> = None;
     let mut hotwords = String::new();
+    let mut config_path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--max-tokens" | "--out" | "--hotwords" => {
+            "--max-tokens" | "--out" | "--hotwords" | "--config" => {
                 i += 1;
                 let v = args.get(i).unwrap_or_else(|| panic!("{a} needs a value"));
                 match a {
                     "--max-tokens" => max_tokens = v.parse().expect("--max-tokens N"),
                     "--hotwords" => hotwords = v.clone(),
+                    "--config" => config_path = Some(v.clone()),
                     _ => out = Some(v),
                 }
             }
@@ -498,8 +501,11 @@ fn cmd_run(args: &[String]) {
         }
         i += 1;
     }
+    let (cfg, cfg_path) = qwen3_asr::config::load(config_path.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    qwen3_asr::log::init(&cfg.log);
+    qwen3_asr::config::announce(&cfg, cfg_path.as_deref(), false);
     if pos.len() < 3 {
-        qwen3_asr::elog!("usage: qwen3-asr run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本]");
+        qwen3_asr::eerr!("usage: qwen3-asr run <llm.gguf> <mmproj.gguf> <audio>... [--max-tokens N] [--out text] [--hotwords 文本] [--config 配置.json]");
         std::process::exit(1);
     }
     let (llm, mmproj, files) = (pos[0], pos[1], &pos[2..]);
@@ -508,7 +514,7 @@ fn cmd_run(args: &[String]) {
     for f in files {
         let prep = qwen3_asr::audio::prepare(f);
         if let Some(why) = prep.skip {
-            qwen3_asr::elog!("run: {f}: 跳过（{why}）");
+            qwen3_asr::einfo!("run: {f}: 跳过（{why}）");
             println!("{}", if multi { format!("{f}\t") } else { String::new() });
             continue;
         }
@@ -531,9 +537,10 @@ fn cmd_run(args: &[String]) {
 
 
 /// 主线 HTTP：serve <llm.gguf> <mmproj.gguf> [--host 127.0.0.1] [--port 8080] [--max-tokens N]
-///            [--hotwords 文本] [--hotwords-file 热词.json]（热词 = 官方 context，塞 system turn；
+///            [--hotwords 文本] [--hotwords-file 热词.json] [--config 配置.json]（热词 = 官方 context，塞 system turn；
 ///            JSON 是 `{"words":["词1","词2"],"context":"整段文本"}`，每请求重读，改文件即生效）
 /// 不给模型路径时取 `$QWEN3_ASR_MODELS/{Qwen3-ASR-1.7B-IQ4_XS.gguf,mmproj-Qwen3-ASR-1.7B-Q8_0.gguf}`（kp 表只覆盖 IQ4_XS 主模型）。
+/// 配置文件读 `log`（开关/级别/文件）与 `audio_store`（训练语音落盘）两段，见 config.rs。
 fn cmd_serve(args: &[String]) {
     let mut pos: Vec<&str> = Vec::new();
     let mut host = "127.0.0.1".to_string();
@@ -541,11 +548,12 @@ fn cmd_serve(args: &[String]) {
     let mut max_tokens = 512usize;
     let mut hotwords: Option<String> = None;
     let mut hotwords_file: Option<String> = None;
+    let mut config_path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--host" | "--port" | "--max-tokens" | "--hotwords" | "--hotwords-file" => {
+            "--host" | "--port" | "--max-tokens" | "--hotwords" | "--hotwords-file" | "--config" => {
                 i += 1;
                 let v = args.get(i).unwrap_or_else(|| panic!("{a} needs a value"));
                 match a {
@@ -553,6 +561,7 @@ fn cmd_serve(args: &[String]) {
                     "--port" => port = v.parse().expect("--port N"),
                     "--hotwords" => hotwords = Some(v.clone()),
                     "--hotwords-file" => hotwords_file = Some(v.clone()),
+                    "--config" => config_path = Some(v.clone()),
                     _ => max_tokens = v.parse().expect("--max-tokens N"),
                 }
             }
@@ -561,16 +570,30 @@ fn cmd_serve(args: &[String]) {
         }
         i += 1;
     }
+    let (cfg, cfg_path) = qwen3_asr::config::load(config_path.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    qwen3_asr::log::init(&cfg.log);
+    qwen3_asr::config::announce(&cfg, cfg_path.as_deref(), true);
     let (llm, mmproj) = match pos.len() {
         2 => (pos[0].to_string(), pos[1].to_string()),
         0 => {
             let d = std::env::var("QWEN3_ASR_MODELS")
-                .unwrap_or_else(|_| panic!("usage: qwen3-asr serve <llm.gguf> <mmproj.gguf> [--port 8080] 或者设 QWEN3_ASR_MODELS"));
+                .unwrap_or_else(|_| panic!("usage: qwen3-asr serve <llm.gguf> <mmproj.gguf> [--port 8080] [--config 配置.json] 或者设 QWEN3_ASR_MODELS"));
             (format!("{d}/Qwen3-ASR-1.7B-IQ4_XS.gguf"), format!("{d}/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"))
         }
         _ => panic!("serve 要 0 或 2 个位置参数（<llm.gguf> <mmproj.gguf>）"),
     };
-    qwen3_asr::serve::serve(&llm, &mmproj, &qwen3_asr::serve::ServeOpts { host, port, max_tokens, hotwords, hotwords_file });
+    qwen3_asr::serve::serve(
+        &llm,
+        &mmproj,
+        &qwen3_asr::serve::ServeOpts {
+            host,
+            port,
+            max_tokens,
+            hotwords,
+            hotwords_file,
+            store: qwen3_asr::store::Store::new(&cfg.audio_store),
+        },
+    );
 }
 
 /// 确定性门：同一 prefill（`dec` 时每轮中间插一次 decode）连跑 N 轮，逐字节比 logits 与
@@ -1068,7 +1091,7 @@ fn check_against_table(
 ) {
     if let Some(old) = table.get(&h) {
         if old != v {
-            qwen3_asr::elog!("求解结果与表不一致: hash {h:016x} opcode {opcode}");
+            qwen3_asr::eerr!("求解结果与表不一致: hash {h:016x} opcode {opcode}");
             std::process::exit(1);
         }
     }
@@ -1187,7 +1210,7 @@ fn cmd_kp_gen(llm: &str, mmproj: &str, out: &str, all: bool) {
         }
     }
     if dup_nb > 0 {
-        qwen3_asr::elog!("warning: {dup_nb} 个 op 与同 hash 条目描述符不同（步长不在 hash 里）");
+        qwen3_asr::eerr!("warning: {dup_nb} 个 op 与同 hash 条目描述符不同（步长不在 hash 里）");
     }
 
     let table: BTreeMap<u64, [i32; HTP_OP_MAX_KERN_PARAMS]> = kp.entries().collect();
@@ -1221,7 +1244,7 @@ fn cmd_kp_gen(llm: &str, mmproj: &str, out: &str, all: bool) {
     }
     if !unsolved.is_empty() {
         let missing_ops: std::collections::BTreeSet<u32> = unsolved.iter().map(|h| reqs[h].0).collect();
-        qwen3_asr::elog!(
+        qwen3_asr::eerr!(
             "kpsolve: {} / {} 条解不出来（opcode {:?}），先补 src/kpsolve.rs 对应求解器",
             unsolved.len(),
             ask.len(),
@@ -1244,21 +1267,21 @@ fn main() {
         Some("probe") => cmd_probe(),
         Some("s11-tile") => {
             if args.len() < 5 {
-                qwen3_asr::elog!("usage: qwen3-asr s11-tile <gguf> <tensor> <out.bin>");
+                qwen3_asr::eerr!("usage: qwen3-asr s11-tile <gguf> <tensor> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s11_tile(&args[2], &args[3], &args[4]);
         }
         Some("s11-sha") => {
             if args.len() < 3 {
-                qwen3_asr::elog!("usage: qwen3-asr s11-sha <gguf> [out.txt]");
+                qwen3_asr::eerr!("usage: qwen3-asr s11-sha <gguf> [out.txt]");
                 std::process::exit(1);
             }
             cmd_s11_sha(&args[2], args.get(3).map(|s| s.as_str()));
         }
         Some("s13-ops") => {
             if args.len() < 4 {
-                qwen3_asr::elog!("usage: qwen3-asr s13-ops <llm.gguf|mmproj.gguf> <enc|prefill:L|decode> <out.txt>");
+                qwen3_asr::eerr!("usage: qwen3-asr s13-ops <llm.gguf|mmproj.gguf> <enc|prefill:L|decode> <out.txt>");
                 std::process::exit(1);
             }
             let (kind, l) = match args[3].split_once(':') {
@@ -1269,7 +1292,7 @@ fn main() {
         }
         Some("s16-diff") => {
             if args.len() < 4 {
-                qwen3_asr::elog!("usage: qwen3-asr s16-diff <llm.gguf> <tokens.bin> [rounds] [dec]");
+                qwen3_asr::eerr!("usage: qwen3-asr s16-diff <llm.gguf> <tokens.bin> [rounds] [dec]");
                 std::process::exit(1);
             }
             let rounds = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(3);
@@ -1278,7 +1301,7 @@ fn main() {
         }
         Some("s13-decode") => {
             if args.len() < 6 {
-                qwen3_asr::elog!("usage: qwen3-asr s13-decode <llm.gguf> <tokens.bin> <ref_prefill_logits.bin|-> <ref_decode_logits.bin|-> [steps]");
+                qwen3_asr::eerr!("usage: qwen3-asr s13-decode <llm.gguf> <tokens.bin> <ref_prefill_logits.bin|-> <ref_decode_logits.bin|-> [steps]");
                 std::process::exit(1);
             }
             let steps = args.get(6).map(|s| s.parse().unwrap()).unwrap_or(1);
@@ -1287,7 +1310,7 @@ fn main() {
         }
         Some("s26-verify") => {
             if args.len() < 4 {
-                qwen3_asr::elog!("usage: qwen3-asr s26-verify <llm.gguf> <tokens.bin> [m] [reps] [scan 块数]");
+                qwen3_asr::eerr!("usage: qwen3-asr s26-verify <llm.gguf> <tokens.bin> [m] [reps] [scan 块数]");
                 std::process::exit(1);
             }
             let m = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(graph::LLM_VERIFY_M as usize);
@@ -1297,14 +1320,14 @@ fn main() {
         }
         Some("s26-tap") => {
             if args.len() < 4 {
-                qwen3_asr::elog!("usage: qwen3-asr s26-tap <llm.gguf> <tokens.bin> [outdir]");
+                qwen3_asr::eerr!("usage: qwen3-asr s26-tap <llm.gguf> <tokens.bin> [outdir]");
                 std::process::exit(1);
             }
             cmd_s26_tap(&args[2], &args[3], args.get(4).map(|s| s.as_str()));
         }
         Some("s26-draft") => {
             if args.len() < 5 {
-                qwen3_asr::elog!("usage: qwen3-asr s26-draft <llm.gguf> <draft.gguf> <tokens.bin> [reps] [outdir]");
+                qwen3_asr::eerr!("usage: qwen3-asr s26-draft <llm.gguf> <draft.gguf> <tokens.bin> [reps] [outdir]");
                 std::process::exit(1);
             }
             let reps = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(10);
@@ -1312,14 +1335,14 @@ fn main() {
         }
         Some("s12-mel") => {
             if args.len() < 4 {
-                qwen3_asr::elog!("usage: qwen3-asr s12-mel <wav> <mel_ref.bin>");
+                qwen3_asr::eerr!("usage: qwen3-asr s12-mel <wav> <mel_ref.bin>");
                 std::process::exit(1);
             }
             cmd_s12_mel(&args[2], &args[3]);
         }
         Some("s12-enc") => {
             if args.len() < 6 {
-                qwen3_asr::elog!("usage: qwen3-asr s12-enc <mmproj.gguf> <wav|mel.bin> <ref_projected.bin> <out.bin>");
+                qwen3_asr::eerr!("usage: qwen3-asr s12-enc <mmproj.gguf> <wav|mel.bin> <ref_projected.bin> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s12_enc(&args[2], &args[3], &args[4], &args[5]);
@@ -1338,13 +1361,13 @@ fn main() {
                 }
             }
             if pos.len() < 2 {
-                qwen3_asr::elog!("usage: qwen3-asr kp-gen <llm.gguf> <mmproj.gguf> [out.bin] [--all]");
+                qwen3_asr::eerr!("usage: qwen3-asr kp-gen <llm.gguf> <mmproj.gguf> [out.bin] [--all]");
                 std::process::exit(1);
             }
             let out = match pos.get(2) {
                 Some(s) => s.as_str(),
                 None if all => {
-                    qwen3_asr::elog!("--all 只做校验，请显式给 out（例如 /tmp/kp.out）");
+                    qwen3_asr::eerr!("--all 只做校验，请显式给 out（例如 /tmp/kp.out）");
                     std::process::exit(1);
                 }
                 None => "src/kparams.bin",
@@ -1353,13 +1376,13 @@ fn main() {
         }
         Some("s10") => {
             if args.len() < 6 {
-                qwen3_asr::elog!("usage: qwen3-asr s10 <dump.bin> <weight.tiled.bin> <act.bin> <out.bin>");
+                qwen3_asr::eerr!("usage: qwen3-asr s10 <dump.bin> <weight.tiled.bin> <act.bin> <out.bin>");
                 std::process::exit(1);
             }
             cmd_s10(&args[2], &args[3], &args[4], &args[5]);
         }
         _ => {
-            qwen3_asr::elog!("usage: qwen3-asr run <llm> <mmproj> <wav>... | serve <llm> <mmproj> [--port N] | kp-gen <llm> <mmproj> [out.bin] [--all] | probe | s12-mel | s12-enc | s13-ops | s13-decode | s16-diff | s26-verify | s26-tap | s11-sha | s11-tile | s10");
+            qwen3_asr::eerr!("usage: qwen3-asr run <llm> <mmproj> <wav>... | serve <llm> <mmproj> [--port N] | kp-gen <llm> <mmproj> [out.bin] [--all] | probe | s12-mel | s12-enc | s13-ops | s13-decode | s16-diff | s26-verify | s26-tap | s11-sha | s11-tile | s10");
             std::process::exit(1);
         }
     }

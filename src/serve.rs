@@ -20,6 +20,8 @@ pub struct ServeOpts {
     pub hotwords: Option<String>,
     /// 热词 JSON 文件（`{"words":[...],"context":"..."}`）：每请求重读。
     pub hotwords_file: Option<String>,
+    /// 训练语音落盘（配置 `audio_store`）。
+    pub store: crate::store::Store,
 }
 
 /// 当前请求的 context 文本：文件优先（改文件即生效），否则用 `--hotwords`。
@@ -32,6 +34,13 @@ fn context_text(opts: &ServeOpts) -> String {
 
 pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
     let mut asr = Asr::new(llm, mmproj);
+    match opts.store.prepare() {
+        Ok(()) => match opts.store.dir() {
+            Some(d) => crate::einfo!("audio_store: 开启，目录 {}", d.display()),
+            None => crate::einfo!("audio_store: 关闭"),
+        },
+        Err(e) => crate::eerr!("audio_store: {e}（转写照常，存盘会失败）"),
+    }
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))
         .unwrap_or_else(|e| panic!("bind {}:{}: {e}", opts.host, opts.port));
     let hw = match (&opts.hotwords_file, &opts.hotwords) {
@@ -39,7 +48,7 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
         (None, Some(t)) => format!("热词 {t:?}"),
         (None, None) => "无热词".to_string(),
     };
-    crate::elog!(
+    crate::einfo!(
         "serve: 模型已加载，http://{}:{}/v1/audio/transcriptions（max-tokens {}，{hw}，单请求串行）",
         opts.host,
         opts.port,
@@ -49,7 +58,7 @@ pub fn serve(llm: &str, mmproj: &str, opts: &ServeOpts) {
     for conn in listener.incoming() {
         match conn {
             Ok(s) => handle(s, opts, &mut asr, &mut seq),
-            Err(e) => crate::elog!("serve: accept: {e}"),
+            Err(e) => crate::eerr!("serve: accept: {e}"),
         }
     }
 }
@@ -81,11 +90,11 @@ fn handle(mut s: TcpStream, opts: &ServeOpts, asr: &mut Asr, seq: &mut u64) {
     let r = respond(&mut s, status, &body);
     let resp_ms = t_resp.elapsed().as_secs_f64() * 1e3;
     if let Err(e) = r {
-        crate::elog!("serve: respond: {e}");
+        crate::eerr!("serve: respond: {e}");
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     if let Some(line) = note.json(method.as_deref(), path.as_deref(), status, ms, read_ms, resp_ms) {
-        eprintln!("{line}");
+        log::raw(note.level(), &line);
     }
 }
 
@@ -102,6 +111,14 @@ enum Note {
 }
 
 impl Note {
+    /// 状态行级别：失败 error，其余 info（`/health` 不打）。
+    fn level(&self) -> log::Level {
+        match self {
+            Note::Silent | Note::Skip { .. } | Note::Done { .. } => log::Level::Info,
+            Note::Fail(_) => log::Level::Error,
+        }
+    }
+
     /// 一行 JSONL（`serve.request`）；`Silent` → None。
     fn json(&self, method: Option<&str>, path: Option<&str>, status: u16, ms: f64, read_ms: f64, resp_ms: f64) -> Option<String> {
         if matches!(self, Note::Silent) {
@@ -141,7 +158,7 @@ impl Note {
 /// 转写：返回 (状态码, 响应体, 状态行业务字段)。
 fn transcribe(req: &Request, opts: &ServeOpts, asr: &mut Asr, seq: &mut u64) -> (u16, String, Note) {
     let ct = req.headers.get("content-type").cloned().unwrap_or_default();
-    let Some((ext, bytes)) = multipart_file(&ct, &req.body) else {
+    let Some((ext, bytes, filename)) = multipart_file(&ct, &req.body) else {
         let e = "multipart/form-data 里没有 file 字段";
         return (400, json_error(e), Note::Fail(e.to_string()));
     };
@@ -171,6 +188,18 @@ fn transcribe(req: &Request, opts: &ServeOpts, asr: &mut Asr, seq: &mut u64) -> 
     let t_tr = t2.elapsed().as_secs_f64() * 1e3;
     let text = run::join_texts(&texts);
     let n_ctx = ctx.chars().count();
+    if opts.store.enabled() && !text.trim().is_empty() {
+        let extra: Vec<(&str, String)> = vec![
+            ("text", log::s(&text)),
+            ("ctx", log::num(n_ctx)),
+            ("write_ms", log::f1(t_write)),
+            ("prep_ms", log::f1(t_prep)),
+            ("transcribe_ms", log::f1(t_tr)),
+        ];
+        if let Err(e) = opts.store.save(id, &ext, filename.as_deref(), &bytes, &extra) {
+            crate::eerr!("audio_store: {e}");
+        }
+    }
     let body = json_text(&text);
     (200, body, Note::Done { id, bytes: bytes.len(), text, ctx: n_ctx, write_ms: t_write, prep_ms: t_prep, tr_ms: t_tr })
 }
@@ -262,8 +291,8 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-/// multipart/form-data 里 `name="file"` 那段 → (扩展名, 内容)。
-fn multipart_file(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
+/// multipart/form-data 里 `name="file"` 那段 → (扩展名, 内容, 原始文件名)。
+fn multipart_file(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>, Option<String>)> {
     if !content_type.to_ascii_lowercase().starts_with("multipart/form-data") {
         return None;
     }
@@ -281,7 +310,8 @@ fn multipart_file(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> 
             pos += 2;
         }
         let head_end = find(body, b"\r\n\r\n", pos)?;
-        let headers = String::from_utf8_lossy(&body[pos..head_end]).to_ascii_lowercase();
+        let raw = String::from_utf8_lossy(&body[pos..head_end]);
+        let headers = raw.to_ascii_lowercase();
         let data_start = head_end + 4;
         let next = find(body, &delim, data_start)?;
         let mut data_end = next;
@@ -289,15 +319,20 @@ fn multipart_file(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> 
             data_end -= 2;
         }
         if headers.contains("name=\"file\"") {
-            let ext = headers
-                .split("filename=\"")
-                .nth(1)
-                .and_then(|r| r.split('"').next())
+            // 文件名保留原始大小写：lower 串与原串字节等长，下标可直接回原串切
+            let filename = headers
+                .find("filename=\"")
+                .and_then(|i| raw.get(i + 10..)?.split('"').next())
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| f.to_string());
+            let ext = filename
+                .as_deref()
                 .and_then(|f| f.rsplit_once('.'))
-                .map(|(_, e)| e.to_string())
+                .map(|(_, e)| e.to_ascii_lowercase())
                 .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
                 .unwrap_or_else(|| "wav".to_string());
-            return Some((ext, body[data_start..data_end].to_vec()));
+            return Some((ext, body[data_start..data_end].to_vec(), filename));
         }
         pos = next + delim.len();
     }
@@ -311,9 +346,10 @@ mod tests {
     fn multipart_takes_file_field() {
         let ct = "multipart/form-data; boundary=----qwen3asrabc";
         let body = b"------qwen3asrboundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhi\r\n------qwen3asrboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.WAV\"\r\nContent-Type: audio/wav\r\n\r\nRIFFxxxx\r\n------qwen3asrboundary--\r\n";
-        let (ext, data) = multipart_file(&ct.replace("qwen3asrabc", "qwen3asrboundary"), body).unwrap();
+        let (ext, data, name) = multipart_file(&ct.replace("qwen3asrabc", "qwen3asrboundary"), body).unwrap();
         assert_eq!(ext, "wav");
         assert_eq!(data, b"RIFFxxxx");
+        assert_eq!(name.as_deref(), Some("a.WAV"));
         assert!(multipart_file("application/json", body).is_none());
     }
 
@@ -327,8 +363,11 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains('\n'));
+        assert_eq!(d.level(), log::Level::Info);
         assert!(Note::Silent.json(Some("GET"), Some("/health"), 200, 0.1, 0.1, 0.0).is_none());
-        let f = Note::Fail("no route HEAD /".into()).json(None, None, 404, 0.4, 0.3, 0.1).unwrap();
+        let fail = Note::Fail("no route HEAD /".into());
+        assert_eq!(fail.level(), log::Level::Error);
+        let f = fail.json(None, None, 404, 0.4, 0.3, 0.1).unwrap();
         assert!(f.contains(r#""method":null,"path":null"#) && f.contains(r#""error":"no route HEAD /""#), "{f}");
         let k = Note::Skip { id: 3, bytes: 5, why: "静音".into() }.json(Some("POST"), Some("/v1/audio/transcriptions"), 200, 9.0, 1.0, 0.0).unwrap();
         assert!(k.ends_with(r#""id":3,"bytes":5,"skip":"静音"}"#), "{k}");

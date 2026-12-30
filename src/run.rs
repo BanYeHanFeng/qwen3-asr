@@ -48,13 +48,13 @@ impl Asr {
         let dev = LlmDev::new(&mut sess, llm);
         let enc = EncoderDev::new(&mut sess, mmproj, &kp);
         let dev_mib = (dev.w.size + dev.c.size + dev.io.size + dev.kv.size + enc.w.size + enc.c.size + enc.io.size) / (1024 * 1024);
-        crate::elog!("load {:.0} ms | {} | device {dev_mib} MiB", t.elapsed().as_secs_f64() * 1e3, dev.info());
+        crate::einfo!("load {:.0} ms | {} | device {dev_mib} MiB", t.elapsed().as_secs_f64() * 1e3, dev.info());
         let tokens = Gguf::open(llm).tokens;
         let detok = Detok::new(tokens.clone());
         let tok = Tokenizer::new(tokens);
         let draft = std::env::var("QWEN3_ASR_DRAFT").ok().map(|p| {
             let d = DraftDev::new(&mut sess, &p, llm, &dev.w);
-            crate::elog!("{}", d.info());
+            crate::einfo!("{}", d.info());
             d
         });
         Asr { sess, dev, enc, detok, tok, draft }

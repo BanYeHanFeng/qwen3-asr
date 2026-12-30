@@ -1,0 +1,11 @@
+{
+  "log": {
+    "enabled": true,
+    "level": "debug",
+    "file": ""
+  },
+  "audio_store": {
+    "enabled": false,
+    "dir": ""
+  }
+}

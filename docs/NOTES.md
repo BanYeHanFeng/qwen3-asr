@@ -36,8 +36,8 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 
 | 命令 | 用途 |
 |---|---|
-| `run <llm> <mmproj> <audio>... [--max-tokens 512] [--out text] [--hotwords T]` | CLI 端到端。stdout = 文本（多文件 `path\ttext`），stderr = JSONL 诊断（`event":"log"` 的 `msg` 里有 `raw: language xx<asr_text>…`） |
-| `serve <llm> <mmproj> [--host] [--port 8080] [--max-tokens N] [--hotwords T \| --hotwords-file F]` | HTTP：`POST /v1/audio/transcriptions`（multipart `file` → `{"text":…}`）、`GET /health`；单请求串行；**服务启动即加载模型（eager），加载完才 bind 监听**；不给 gguf 取 `$QWEN3_ASR_MODELS` |
+| `run <llm> <mmproj> <audio>... [--max-tokens 512] [--out text] [--hotwords T] [--config F]` | CLI 端到端。stdout = 文本（多文件 `path\ttext`），stderr = JSONL 诊断（`event":"log"` 的 `msg` 里有 `raw: language xx<asr_text>…`） |
+| `serve <llm> <mmproj> [--host] [--port 8080] [--max-tokens N] [--hotwords T \| --hotwords-file F] [--config F]` | HTTP：`POST /v1/audio/transcriptions`（multipart `file` → `{"text":…}`）、`GET /health`；单请求串行；**服务启动即加载模型（eager），加载完才 bind 监听**；不给 gguf 取 `$QWEN3_ASR_MODELS` |
 | `probe` | session 指纹：8 线程 / hvx 6 / hmx 1 / vtcm 8 MB / max_vmem |
 | `s13-ops <gguf> <enc\|prefill:L\|decode:L\|verify\|draft-inject\|draft-inject8\|draft-main:L> <out.txt>` | 只构图落 op 表（host 可跑），配 `tools/opdiff.py` / `conndiff.py`；打印 `<图>: N tensors, M ops, compute B`（冒烟门读它） |
 | `s16-diff <llm> <tokens.bin> [rounds] [dec]` | 确定性门：同一 prefill 连跑 N 轮（每轮插一次 decode），逐字节比 logits 与计算 buffer，打印首个飘的 op |
@@ -57,7 +57,7 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 
 ### 2.2 常驻服务（/opt/qwen3-asr + systemd）
 
-`/opt/qwen3-asr/{bin,lib,models}` 放二进制 + skel + IQ4_XS 主模型 + draft + mmproj Q8_0；unit `qwen3-asr.service` 起
+`/opt/qwen3-asr/{bin,lib,models}` 放二进制 + skel + IQ4_XS 主模型 + draft + mmproj Q8_0（可选配置文件 `/opt/qwen3-asr/config.json`，见 §2.3）；unit `qwen3-asr.service` 起
 `serve --host 127.0.0.1 --port 8080 --hotwords-file /opt/qwen3-asr/hotwords.json`，Environment 设
 `QWEN3_ASR_LIB_DIR` / `QWEN3_ASR_MODELS` / `QWEN3_ASR_DRAFT` / `TMPDIR`。
 `systemctl start/stop/restart qwen3-asr`，`curl 127.0.0.1:8080/health` → `{"status":"ok"}`，
@@ -66,10 +66,28 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 - **Android 目标的 `std::env::temp_dir()` 就是 `/data/local/tmp`**，容器里没这个目录 → 上传音频落盘就 500：unit 里给 `Environment=TMPDIR=/tmp/qwen3-asr` + `ExecStartPre=/bin/mkdir -p`。
 - 非 16k 单声道 wav 才需要 PATH 里有 ffmpeg/ffprobe（wav 直接读）。
 - 热词：`--hotwords-file`（JSON `{"words":[…],"context":"…"}`，每请求重读、改文件即生效，解析失败只告警并按无热词处理）；注入点照官方 `_build_messages`。
-- **日志一律 JSONL**（stderr，同落 `/var/log/qwen3-asr/qwen3-asr.log`；`src/log.rs`）：一行一个 JSON 对象 `{"ts":"YYYY-MM-DD HH:MM:SS.mmm","event":"…",…}`，`ts` 是本地时间（`src/clock.rs`；偏移取 `$TZ` → `/etc/localtime` 的 TZif footer（如 `CST-8`），无 DST 规则，解析不了退 UTC）。
-  `event`：`log` = 诊断文本，整条消息在 `msg` 里（走 `elog!` 宏，CLI 的 usage/warn 同）；`serve.request` = 每请求状态行（见下）；`prof` / `tr` = QAS_PROF / QAS_TRACE 机器行，字段化（`seq/idx/opcode/usecs/cycles`、`seq/thread/i/id/info/cycles`，一次 submit 的这批共用同一个 `ts`）。
+- **日志一律 JSONL**（默认落 `/opt/qwen3-asr/qwen3-asr.log`，见 §2.3 的 `log.file`；可按 §2.3 改级别/落盘；`src/log.rs`）：一行一个 JSON 对象 `{"ts":"YYYY-MM-DD HH:MM:SS.mmm","event":"…",…}`，`ts` 是本地时间（`src/clock.rs`；偏移取 `$TZ` → `/etc/localtime` 的 TZif footer（如 `CST-8`），无 DST 规则，解析不了退 UTC）。
+  `event`：`log` = 诊断/信息/错误文本，整条消息在 `msg` 里（`elog!` = debug 诊断、`einfo!` = info 运维行、`eerr!` = error，级别见 §2.3）；`serve.request` = 每请求状态行（见下）；`prof` / `tr` = QAS_PROF / QAS_TRACE 机器行，字段化（`seq/idx/opcode/usecs/cycles`、`seq/thread/i/id/info/cycles`，一次 submit 的这批共用同一个 `ts`）。
   serve 每请求一行 `serve.request`（`/health` 不打）：`{"ts":"2026-12-23 22:41:38.250","event":"serve.request","method":"POST","path":"/v1/audio/transcriptions","status":200,"ms":328.4,"read_ms":1.2,"resp_ms":0.1,"id":41,"bytes":44044,"text":"…","ctx":44,"write_ms":0.1,"prep_ms":0.3,"transcribe_ms":162.8}`。
   `ms` 总耗时含读请求体与回包（客户端口径）；`id` = 进程内请求序号（与 /tmp 落盘名 `qwen3asr-srv-<pid>-<N>` 一致）；400/404/500 与跳过也出状态行（`error` / `skip` 字段，读请求失败时 `method`/`path` 为 null），respond 失败单独记一行；`text` 走 JSON 转义（换行 = `\n`）保证一条请求一行。
+
+### 2.3 配置文件（config.json）
+
+JSON，字段都可省（默认值保持旧行为），未知键忽略；模板见仓库根 `config.example.json`：
+
+```json
+{
+  "log": { "enabled": true, "level": "debug", "file": "" },
+  "audio_store": { "enabled": false, "dir": "" }
+}
+```
+
+- 查找顺序：`--config <path>`（显式，必须可读）→ `$QWEN3_ASR_CONFIG` → `./config.json` → `<可执行文件目录>/config.json` → 都没有用默认值；读取/解析失败直接 panic（不带着错配置跑）。部署时放 `/opt/qwen3-asr/config.json`（unit 的 WorkingDirectory 下自动发现）即可。
+- `log.enabled` 总开关；`log.level` = `off` / `error` / `info` / `debug`（默认 `debug`，与旧行为一致）：`error` 只出错误；`info` 出 `serve.request` 状态行 + 启动/加载行；`debug` 另含逐条诊断（`elog!` 宏、`raw:`、spec/encoder 统计、`QAS_PROF`/`QAS_TRACE` 的 `prof`/`tr`）。按行过滤，事件 JSON 结构不变。`log.file`：留空 → `<可执行文件目录>/../qwen3-asr.log`（部署布局 `/opt/qwen3-asr/bin/qwen3-asr` 即 `/opt/qwen3-asr/qwen3-asr.log`，与 `hotwords.json` 同层）；`"-"` → stderr；非空 → 追加写该路径（目录自动建）。落盘时只写文件不写 stderr（systemd 的 `StandardError=append:/var/log/...` 只再收 panic）；依赖 stderr 抓 `QAS_PROF`/诊断的用法配 `"file":"-"`。
+- `audio_store.dir` 留空 → `<可执行文件目录>/../audio`（部署即 `/opt/qwen3-asr/audio`，与 `qwen3-asr.log`、`hotwords.json` 同级）；非空相对路径按进程 cwd 解析。`audio_store.enabled` 开 → 转写成功且文本非空的请求，把**原始上传文件原样**存到 `<dir>/<YYYYMMDD>/<HHMMSS-mmm>-<id>.<ext>`，并追加一行 `<dir>/metadata.jsonl`：
+  `{"ts":"2026-12-29 19:41:38.250","event":"audio","id":41,"audio":"20261229/194138-250-41.wav","ext":"wav","bytes":44044,"filename":"a.wav","text":"…","ctx":44,"write_ms":0.1,"prep_ms":0.3,"transcribe_ms":162.8}`。
+  `audio` 相对 `<dir>`；`filename` 是 multipart 原始文件名；静音跳过 / 失败 / 空文本不存；写盘失败只记 error 日志，不影响转写响应。
+- 生效范围：`serve` 读 `log` + `audio_store`；`run` 只读 `log`；其它子命令不读配置。
 
 ## 3. 复现 / 验收
 
@@ -91,7 +109,7 @@ cargo build --release --target aarch64-unknown-linux-gnu # host：构图 / sha /
 
 | 什么 | 在哪 |
 |---|---|
-| 仓库布局 | `src/` Rust host · `lib/` 冻结 skel · `models/` gguf（gitignore）· `eval/` 主集 `speechio_zh00019/` · `tools/` 冒烟门 / bench / numpy 对拍参考 / `qwen3_asr.py` client |
+| 仓库布局 | `src/` Rust host · `config.example.json` 配置模板 · `lib/` 冻结 skel · `models/` gguf（gitignore）· `eval/` 主集 `speechio_zh00019/` · `tools/` 冒烟门 / bench / numpy 对拍参考 / `qwen3_asr.py` client |
 | 模型 | `models/`：**Qwen3-ASR-1.7B-IQ4_XS.gguf 1.02 GiB（默认）** + **Qwen3-ASR-1.7B-BF16.gguf 3.79 GiB（全精度参考）** + mmproj 339 MiB + **asr-dflash2-IQ4_XS.gguf（draft，224 MiB）**；均不入 git |
 | 评测集 | `eval/speechio_zh00019/`（`manifest_pair.tsv` + `wav_pair/` + `run_cer.py` + `merge.py`） |
 | skel 源码补丁 | `lib/skel-v79.patch.gz`（相对上游 `e147272` 的 `ggml-hexagon/htp` 全部改动：GELU_ERF v79 / FA 多线程 / ROPE+FWHT / SET_ROWS+FWHT / HMX 流水线阈值 m>4 / GET_ROWS flat IQ4_NL+IQ4_XS / 删 argsort+concat op 等）；改设备内核就在这上面加 |
